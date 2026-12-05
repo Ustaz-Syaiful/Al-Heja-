@@ -9,6 +9,7 @@ import {
   Trash2,
   LogOut,
   Save,
+  Check,
 } from 'lucide-react';
 import {
   BARIS_INFO,
@@ -17,6 +18,7 @@ import {
   RecordSymbol,
 } from '../data/alHejaData';
 import {
+  AllBarisRecords,
   AuthStatusResponse,
   loginTeacherPasscode,
   setupInitialTeacherPasscode,
@@ -24,11 +26,15 @@ import {
 } from '../utils/tursoSync';
 
 interface RecordSheetViewProps {
+  students: TursoStudentRecord[];
   studentId: string;
   studentName: string;
   onChangeStudentName: (name: string) => void;
+  onSelectStudent: (id: string) => void;
+  onCreateStudent: (name: string) => Promise<void>;
+  onDeleteStudent: (id: string) => Promise<void>;
   activeBaris: BarisType;
-  allRecords: Record<BarisType, Record<string, RecordSymbol>>;
+  allRecords: AllBarisRecords;
   onUpdateSymbol: (baris: BarisType, letterId: string, symbol: RecordSymbol) => void;
   onResetBaris: (baris: BarisType) => void;
   onStartDrill: (baris: BarisType) => void;
@@ -36,14 +42,10 @@ interface RecordSheetViewProps {
   dbReady: boolean;
   authStatus: AuthStatusResponse | null;
   isAuthenticated: boolean;
-  tursoStudents: TursoStudentRecord[];
   syncBusy: boolean;
   syncError: string | null;
   onAuthSuccess: (token: string) => void;
   onLogoutTeacher: () => void;
-  onSelectTursoStudent: (student: TursoStudentRecord) => void;
-  onCreateTursoStudent: (name: string) => Promise<void>;
-  onDeleteTursoStudent: (id: string) => Promise<void>;
   onManualSync: () => void;
 }
 
@@ -82,10 +84,31 @@ function getSymbolStyle(sym: RecordSymbol): {
   }
 }
 
+function getBarisProgress(records: AllBarisRecords, baris: BarisType) {
+  const values = Object.values(records[baris]);
+  const mastered = values.filter((v) => v === '/' || v === 'M').length;
+  const weak = values.filter((v) => v === 'X' || v === 'U').length;
+  return { mastered, weak, tested: mastered + weak };
+}
+
+function getStudentOverallProgress(records: AllBarisRecords) {
+  const fathah = getBarisProgress(records, 'fathah');
+  const kasrah = getBarisProgress(records, 'kasrah');
+  const dhommah = getBarisProgress(records, 'dhommah');
+  const totalMastered = fathah.mastered + kasrah.mastered + dhommah.mastered;
+  const totalWeak = fathah.weak + kasrah.weak + dhommah.weak;
+  const percentage = Math.round((totalMastered / 84) * 100);
+  return { fathah, kasrah, dhommah, totalMastered, totalWeak, percentage };
+}
+
 export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
+  students,
   studentId,
   studentName,
   onChangeStudentName,
+  onSelectStudent,
+  onCreateStudent,
+  onDeleteStudent,
   activeBaris,
   allRecords,
   onUpdateSymbol,
@@ -95,14 +118,10 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
   dbReady,
   authStatus,
   isAuthenticated,
-  tursoStudents,
   syncBusy,
   syncError,
   onAuthSuccess,
   onLogoutTeacher,
-  onSelectTursoStudent,
-  onCreateTursoStudent,
-  onDeleteTursoStudent,
   onManualSync,
 }) => {
   const [passcodeInput, setPasscodeInput] = useState<string>('');
@@ -110,6 +129,7 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [newStudentName, setNewStudentName] = useState<string>('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const leftColumn = HIJAIYYAH_LETTERS.slice(0, 14);
   const rightColumn = HIJAIYYAH_LETTERS.slice(14, 28);
@@ -155,19 +175,11 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
     e.preventDefault();
     const trimmed = newStudentName.trim();
     if (!trimmed) return;
-    await onCreateTursoStudent(trimmed);
+    await onCreateStudent(trimmed);
     setNewStudentName('');
   };
 
-  const countStats = (baris: BarisType) => {
-    const rec = allRecords[baris];
-    const values = Object.values(rec);
-    const mastered = values.filter((v) => v === '/' || v === 'M').length;
-    const weak = values.filter((v) => v === 'X' || v === 'U').length;
-    return { mastered, weak, tested: mastered + weak };
-  };
-
-  const activeStats = countStats(activeBaris);
+  const activeStats = getBarisProgress(allRecords, activeBaris);
   const barisMeta = BARIS_INFO[activeBaris];
 
   const handleCycleSymbol = (letterId: string) => {
@@ -175,6 +187,28 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
     const idx = SYMBOL_CYCLE.indexOf(cur);
     const next = SYMBOL_CYCLE[(idx + 1) % SYMBOL_CYCLE.length];
     onUpdateSymbol(activeBaris, letterId, next);
+  };
+
+  const renderBarisProgressCell = (mastered: number, weak: number) => {
+    const pct = Math.round((mastered / 28) * 100);
+    return (
+      <div className="space-y-1 min-w-[96px]">
+        <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
+          <span className="font-semibold text-slate-800">{mastered}/28</span>
+          {weak > 0 && (
+            <span className="text-[11px] font-medium text-amber-700">{weak} ulang</span>
+          )}
+        </div>
+        <svg
+          className="h-1.5 w-full rounded-full bg-slate-100"
+          viewBox="0 0 100 6"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          {pct > 0 && <rect x="0" y="0" width={pct} height="6" rx="3" fill="#0d9488" />}
+        </svg>
+      </div>
+    );
   };
 
   const renderHalfTable = (letters: typeof HIJAIYYAH_LETTERS, startIdx: number) => (
@@ -230,7 +264,7 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Header & Student Info */}
+      {/* Header & Active Student Rename + Actions */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-4">
         <div>
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -250,13 +284,14 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
             <label htmlFor="student-name" className="text-xs font-medium text-slate-600 whitespace-nowrap">
-              Nama Murid:
+              Nama Murid Aktif:
             </label>
             <input
               id="student-name"
               type="text"
               value={studentName}
               onChange={(e) => onChangeStudentName(e.target.value)}
+              maxLength={80}
               placeholder="Contoh: Ahmad"
               className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600 w-44"
             />
@@ -286,16 +321,265 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
               onClick={() => onStartTest(activeBaris)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
             >
-              Uji Murid (Ya' → Alif)
+              Uji Murid (Ya&apos; → Alif)
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
       </div>
 
+      {/* Unified Student Registration & Per-Student Progress Tracker (Always Available) */}
+      <section
+        aria-label="Pengurusan Murid dan Perkembangan"
+        className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+      >
+        <div className="flex flex-col gap-4 border-b border-slate-200 bg-slate-50/70 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <h3 className="text-base font-bold text-slate-900">
+              Senarai &amp; Perkembangan Setiap Murid
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
+              {students.length} murid berdaftar · Pilih murid untuk mengemaskini rekod atau memulakan ujian.
+            </p>
+          </div>
+
+          <form onSubmit={handleAddStudentSubmit} className="flex flex-wrap items-center gap-2">
+            <label htmlFor="new-student-name-input" className="sr-only">
+              Masukkan nama murid baharu
+            </label>
+            <input
+              id="new-student-name-input"
+              type="text"
+              value={newStudentName}
+              onChange={(e) => setNewStudentName(e.target.value)}
+              maxLength={80}
+              placeholder="Masukkan nama murid baharu..."
+              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600 w-full sm:w-64"
+            />
+            <button
+              type="submit"
+              disabled={syncBusy || !newStudentName.trim()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              <span>Tambah Murid</span>
+            </button>
+          </form>
+        </div>
+
+        {/* Desktop Student Progress Table */}
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 bg-white text-xs font-semibold text-slate-500">
+                <th className="py-3 px-4">Nama Murid</th>
+                <th className="py-3 px-4">Fathah (a)</th>
+                <th className="py-3 px-4">Kasrah (i)</th>
+                <th className="py-3 px-4">Dhommah (u)</th>
+                <th className="py-3 px-4">Keseluruhan</th>
+                <th className="py-3 px-4 text-right">Tindakan</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {students.map((st) => {
+                const isActive = st.id === studentId;
+                const progress = getStudentOverallProgress(st.allRecords);
+                const isConfirmingDelete = confirmDeleteId === st.id;
+
+                return (
+                  <tr
+                    key={st.id}
+                    className={isActive ? 'bg-teal-50/40' : 'hover:bg-slate-50/70 transition-colors'}
+                  >
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectStudent(st.id)}
+                          className="text-left font-semibold text-slate-900 hover:text-teal-800 transition-colors"
+                        >
+                          {st.studentName.trim() || 'Murid'}
+                        </button>
+                        {isActive && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-800">
+                            <Check className="h-3 w-3" />
+                            Aktif
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      {renderBarisProgressCell(progress.fathah.mastered, progress.fathah.weak)}
+                    </td>
+                    <td className="py-3 px-4">
+                      {renderBarisProgressCell(progress.kasrah.mastered, progress.kasrah.weak)}
+                    </td>
+                    <td className="py-3 px-4">
+                      {renderBarisProgressCell(progress.dhommah.mastered, progress.dhommah.weak)}
+                    </td>
+                    <td className="py-3 px-4 tabular-nums">
+                      <div className="text-xs font-bold text-slate-900">
+                        {progress.totalMastered}/84 ({progress.percentage}%)
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {progress.totalWeak > 0
+                          ? `${progress.totalWeak} huruf perlu latih tubi`
+                          : progress.totalMastered === 84
+                            ? 'Selesai semua baris'
+                            : 'Tiada huruf lemah'}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center justify-end gap-2">
+                        {!isActive && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectStudent(st.id)}
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap"
+                          >
+                            Pilih
+                          </button>
+                        )}
+                        {students.length > 1 && !isConfirmingDelete && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(st.id)}
+                            disabled={syncBusy}
+                            aria-label={`Padam rekod ${st.studentName}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 hover:border-red-200 disabled:opacity-40 transition-colors whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Padam</span>
+                          </button>
+                        )}
+                        {isConfirmingDelete && (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                void onDeleteStudent(st.id);
+                              }}
+                              disabled={syncBusy}
+                              className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 transition-colors whitespace-nowrap"
+                            >
+                              Sahkan
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Mobile Student Progress List */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {students.map((st) => {
+            const isActive = st.id === studentId;
+            const progress = getStudentOverallProgress(st.allRecords);
+            const isConfirmingDelete = confirmDeleteId === st.id;
+
+            return (
+              <div
+                key={st.id}
+                className={`p-4 space-y-3 ${isActive ? 'bg-teal-50/40' : 'bg-white'}`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-slate-900">
+                        {st.studentName.trim() || 'Murid'}
+                      </span>
+                      {isActive && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-800">
+                          <Check className="h-3 w-3" />
+                          Aktif
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+                      Keseluruhan: {progress.totalMastered}/84 ({progress.percentage}%)
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {!isActive && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectStudent(st.id)}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
+                      >
+                        Pilih
+                      </button>
+                    )}
+                    {students.length > 1 && !isConfirmingDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(st.id)}
+                        aria-label={`Padam ${st.studentName}`}
+                        className="rounded-lg border border-slate-200 bg-white p-1.5 text-red-700"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {isConfirmingDelete && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            void onDeleteStudent(st.id);
+                          }}
+                          className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white"
+                        >
+                          Sahkan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600"
+                        >
+                          Batal
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3 pt-1">
+                  <div>
+                    <div className="text-[11px] text-slate-500 mb-1">Fathah</div>
+                    {renderBarisProgressCell(progress.fathah.mastered, progress.fathah.weak)}
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500 mb-1">Kasrah</div>
+                    {renderBarisProgressCell(progress.kasrah.mastered, progress.kasrah.weak)}
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500 mb-1">Dhommah</div>
+                    {renderBarisProgressCell(progress.dhommah.mastered, progress.dhommah.weak)}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Turso Cloud Sync Panel (shown when Turso backend is configured) */}
       {dbReady && (
-        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           {!isAuthenticated ? (
             <form
               onSubmit={handlePasscodeSubmit}
@@ -312,8 +596,8 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
                 </div>
                 <p className="text-xs text-slate-600">
                   {authStatus?.mode === 'unclaimed'
-                    ? 'Cipta kata laluan guru (minimum 4 aksara) untuk melindungi rekod murid dalam pangkalan data Turso.'
-                    : 'Masukkan kata laluan guru untuk memuatkan dan menyegerakkan rekod murid dengan Turso.'}
+                    ? 'Cipta kata laluan guru (minimum 4 aksara) untuk menyegerakkan rekod semua murid ke pangkalan data Turso.'
+                    : 'Masukkan kata laluan guru untuk menyegerakkan dan memuatkan rekod murid dari pangkalan data Turso.'}
                 </p>
                 {authError && (
                   <p className="text-xs font-semibold text-red-700">{authError}</p>
@@ -358,88 +642,38 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
               </div>
             </form>
           ) : (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
                 <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                   <Database className="h-4 w-4 text-teal-700" />
-                  <span>Senarai Murid Dalam Turso ({tursoStudents.length})</span>
+                  <span>Penyegerakan Awan Turso Aktif</span>
                 </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={onManualSync}
-                    disabled={syncBusy}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50 transition-colors whitespace-nowrap"
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    <span>{syncBusy ? 'Menyimpan...' : 'Simpan ke Turso'}</span>
-                  </button>
-                  {tursoStudents.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => void onDeleteTursoStudent(studentId)}
-                      disabled={syncBusy}
-                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 transition-colors whitespace-nowrap"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>Padam Murid</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onLogoutTeacher}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    <span>Log Keluar</span>
-                  </button>
-                </div>
+                <p className="text-xs text-slate-600">
+                  Semua perubahan nama murid dan rekod penguasaan disimpan secara automatik ke Turso.
+                </p>
+                {syncError && (
+                  <p className="text-xs font-semibold text-red-700">{syncError}</p>
+                )}
               </div>
 
-              {syncError && (
-                <p className="text-xs font-semibold text-red-700">{syncError}</p>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {tursoStudents.map((st) => {
-                    const isActive = st.id === studentId;
-                    return (
-                      <button
-                        key={st.id}
-                        type="button"
-                        onClick={() => onSelectTursoStudent(st)}
-                        className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                          isActive
-                            ? 'border-teal-700 bg-teal-700 text-white'
-                            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                        }`}
-                      >
-                        {st.studentName}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <form onSubmit={handleAddStudentSubmit} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={newStudentName}
-                    onChange={(e) => setNewStudentName(e.target.value)}
-                    placeholder="Nama murid baharu"
-                    aria-label="Nama murid baharu"
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600 w-40"
-                  />
-                  <button
-                    type="submit"
-                    disabled={syncBusy || !newStudentName.trim()}
-                    className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap"
-                  >
-                    <UserPlus className="h-3.5 w-3.5" />
-                    <span>Tambah Murid</span>
-                  </button>
-                </form>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onManualSync}
+                  disabled={syncBusy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{syncBusy ? 'Menyimpan...' : 'Simpan ke Turso'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogoutTeacher}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Log Keluar</span>
+                </button>
               </div>
             </div>
           )}

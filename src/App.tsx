@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Volume2, VolumeX, CheckCircle2 } from 'lucide-react';
+import { Volume2, VolumeX, CheckCircle2, UserPlus, Users, X } from 'lucide-react';
 import {
   BARIS_INFO,
   BarisType,
@@ -10,6 +10,7 @@ import { AssessmentMode } from './components/AssessmentMode';
 import { DrillSetupAndSession } from './components/DrillSetupAndSession';
 import { RecordSheetView } from './components/RecordSheetView';
 import {
+  AllBarisRecords,
   AuthStatusResponse,
   checkBackendHealth,
   deleteTursoStudent,
@@ -24,71 +25,130 @@ type AppView = 'study' | 'assessment' | 'drill' | 'records';
 
 const STORAGE_KEY = 'modul_al_heja_state_v1';
 
-interface PersistedState {
-  studentId: string;
-  studentName: string;
-  allRecords: Record<BarisType, Record<string, RecordSymbol>>;
+interface PersistedMultiState {
+  activeStudentId: string;
+  students: TursoStudentRecord[];
 }
 
-const EMPTY_RECORDS: Record<BarisType, Record<string, RecordSymbol>> = {
-  fathah: {},
-  kasrah: {},
-  dhommah: {},
-};
+interface LegacyPersistedState {
+  studentId?: string;
+  studentName?: string;
+  allRecords?: Partial<AllBarisRecords>;
+}
 
-function loadInitialState(): PersistedState {
+function createEmptyRecords(): AllBarisRecords {
+  return {
+    fathah: {},
+    kasrah: {},
+    dhommah: {},
+  };
+}
+
+function normalizeRecords(raw?: Partial<AllBarisRecords> | null): AllBarisRecords {
+  return {
+    fathah: raw?.fathah ? { ...raw.fathah } : {},
+    kasrah: raw?.kasrah ? { ...raw.kasrah } : {},
+    dhommah: raw?.dhommah ? { ...raw.dhommah } : {},
+  };
+}
+
+function hasStudentProgress(rec: AllBarisRecords): boolean {
+  return (
+    Object.keys(rec.fathah).length > 0 ||
+    Object.keys(rec.kasrah).length > 0 ||
+    Object.keys(rec.dhommah).length > 0
+  );
+}
+
+function createDefaultStudent(): TursoStudentRecord {
+  return {
+    id: 'murid-1',
+    studentName: 'Murid 1',
+    allRecords: createEmptyRecords(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function loadInitialState(): PersistedMultiState {
+  const fallbackStudent = createDefaultStudent();
   if (typeof window === 'undefined') {
-    return { studentId: 'murid-1', studentName: 'Murid 1', allRecords: EMPTY_RECORDS };
+    return { activeStudentId: fallbackStudent.id, students: [fallbackStudent] };
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      return {
-        studentId: parsed.studentId || 'murid-1',
-        studentName: parsed.studentName || 'Murid 1',
-        allRecords: {
-          fathah: parsed.allRecords?.fathah || {},
-          kasrah: parsed.allRecords?.kasrah || {},
-          dhommah: parsed.allRecords?.dhommah || {},
-        },
-      };
+      const parsed = JSON.parse(raw) as Partial<PersistedMultiState> & LegacyPersistedState;
+
+      if (Array.isArray(parsed.students) && parsed.students.length > 0) {
+        const cleanedStudents: TursoStudentRecord[] = parsed.students
+          .filter((item): item is TursoStudentRecord => Boolean(item && typeof item.id === 'string'))
+          .map((item) => ({
+            id: item.id,
+            studentName: (item.studentName || 'Murid').slice(0, 80),
+            allRecords: normalizeRecords(item.allRecords),
+            updatedAt: item.updatedAt || new Date().toISOString(),
+          }));
+
+        if (cleanedStudents.length > 0) {
+          const validActive = cleanedStudents.some((s) => s.id === parsed.activeStudentId)
+            ? (parsed.activeStudentId as string)
+            : cleanedStudents[0].id;
+          return { activeStudentId: validActive, students: cleanedStudents };
+        }
+      }
+
+      // Migrate legacy v1 single-student format
+      if (parsed.studentId || parsed.studentName || parsed.allRecords) {
+        const migrated: TursoStudentRecord = {
+          id: parsed.studentId || 'murid-1',
+          studentName: (parsed.studentName || 'Murid 1').slice(0, 80),
+          allRecords: normalizeRecords(parsed.allRecords),
+          updatedAt: new Date().toISOString(),
+        };
+        return { activeStudentId: migrated.id, students: [migrated] };
+      }
     }
   } catch {
     // Ignore storage read errors
   }
-  return { studentId: 'murid-1', studentName: 'Murid 1', allRecords: EMPTY_RECORDS };
+  return { activeStudentId: fallbackStudent.id, students: [fallbackStudent] };
 }
 
 export default function App() {
-  const [initialState] = useState<PersistedState>(() => loadInitialState());
+  const [initialState] = useState<PersistedMultiState>(() => loadInitialState());
   const [activeView, setActiveView] = useState<AppView>('study');
   const [activeBaris, setActiveBaris] = useState<BarisType>('fathah');
-  const [studentId, setStudentId] = useState<string>(initialState.studentId);
-  const [studentName, setStudentName] = useState<string>(initialState.studentName);
-  const [allRecords, setAllRecords] = useState<Record<BarisType, Record<string, RecordSymbol>>>(
-    initialState.allRecords
-  );
+  const [students, setStudents] = useState<TursoStudentRecord[]>(initialState.students);
+  const [activeStudentId, setActiveStudentId] = useState<string>(initialState.activeStudentId);
   const [muted, setMuted] = useState<boolean>(false);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+
+  // Quick student add UI in toolbar
+  const [showQuickAdd, setShowQuickAdd] = useState<boolean>(false);
+  const [quickAddName, setQuickAddName] = useState<string>('');
 
   // Turso cloud sync state (auth token stays in React memory only)
   const [dbReady, setDbReady] = useState<boolean>(false);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [teacherToken, setTeacherToken] = useState<string | null>(null);
-  const [tursoStudents, setTursoStudents] = useState<TursoStudentRecord[]>([]);
   const [syncBusy, setSyncBusy] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const skipNextAutoSyncRef = useRef<boolean>(false);
 
+  const activeStudent =
+    students.find((s) => s.id === activeStudentId) ?? students[0] ?? createDefaultStudent();
+  const studentId = activeStudent.id;
+  const studentName = activeStudent.studentName;
+  const allRecords = activeStudent.allRecords;
+
   useEffect(() => {
     try {
-      const payload: PersistedState = { studentId, studentName, allRecords };
+      const payload: PersistedMultiState = { activeStudentId, students };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage write errors
     }
-  }, [studentId, studentName, allRecords]);
+  }, [activeStudentId, students]);
 
   // Preload browser speechSynthesis voices cleanly & check if Turso backend is ready
   useEffect(() => {
@@ -116,9 +176,9 @@ export default function App() {
       token: string,
       id: string,
       name: string,
-      recordsPayload: Record<BarisType, Record<string, RecordSymbol>>
-    ) => {
-      const trimmedName = name.trim() || 'Murid 1';
+      recordsPayload: AllBarisRecords
+    ): Promise<TursoStudentRecord | null> => {
+      const trimmedName = name.trim().slice(0, 80) || 'Murid 1';
       setSyncBusy(true);
       setSyncError(null);
       const res = await saveTursoStudent(token, id, trimmedName, recordsPayload);
@@ -129,21 +189,15 @@ export default function App() {
           setTeacherToken(null);
         }
         setSyncError(res.error);
-        return;
+        return null;
       }
 
-      setTursoStudents((prev) => {
-        const exists = prev.some((s) => s.id === res.student.id);
-        if (exists) {
-          return prev.map((s) => (s.id === res.student.id ? res.student : s));
-        }
-        return [res.student, ...prev];
-      });
+      return res.student;
     },
     []
   );
 
-  // Debounced automatic save to Turso when signed in and records/name change
+  // Debounced automatic save to Turso when signed in and active student's name/records change
   useEffect(() => {
     if (!dbReady || !teacherToken) return;
     if (skipNextAutoSyncRef.current) {
@@ -172,103 +226,141 @@ export default function App() {
       return;
     }
 
-    const students = listRes.students;
-    if (students.length === 0) {
-      // Seed Turso with the active local student record
-      await syncStudentToTurso(token, studentId, studentName, allRecords);
-      return;
+    const cloudStudents = listRes.students;
+    const mergedMap = new Map<string, TursoStudentRecord>();
+    for (const cs of cloudStudents) {
+      mergedMap.set(cs.id, cs);
     }
 
-    setTursoStudents(students);
-    const matching = students.find((s) => s.id === studentId);
-    const hasLocalProgress =
-      Object.keys(allRecords.fathah).length > 0 ||
-      Object.keys(allRecords.kasrah).length > 0 ||
-      Object.keys(allRecords.dhommah).length > 0;
+    const toUpload: TursoStudentRecord[] = [];
+    for (const ls of students) {
+      const existing = mergedMap.get(ls.id);
+      const localHasData =
+        hasStudentProgress(ls.allRecords) || ls.studentName.trim() !== 'Murid 1';
+      if (!existing) {
+        if (localHasData || cloudStudents.length === 0) {
+          mergedMap.set(ls.id, ls);
+          toUpload.push(ls);
+        }
+      } else if (!hasStudentProgress(existing.allRecords) && hasStudentProgress(ls.allRecords)) {
+        mergedMap.set(ls.id, ls);
+        toUpload.push(ls);
+      }
+    }
 
-    if (matching) {
+    for (const item of toUpload) {
+      await syncStudentToTurso(token, item.id, item.studentName, item.allRecords);
+    }
+
+    const mergedList = Array.from(mergedMap.values());
+    if (mergedList.length > 0) {
       skipNextAutoSyncRef.current = true;
-      setStudentId(matching.id);
-      setStudentName(matching.studentName);
-      setAllRecords(matching.allRecords);
-    } else if (!hasLocalProgress) {
-      const first = students[0];
-      skipNextAutoSyncRef.current = true;
-      setStudentId(first.id);
-      setStudentName(first.studentName);
-      setAllRecords(first.allRecords);
-    } else {
-      await syncStudentToTurso(token, studentId, studentName, allRecords);
+      setStudents(mergedList);
+      if (!mergedMap.has(activeStudentId)) {
+        setActiveStudentId(mergedList[0].id);
+      }
     }
     setSyncBusy(false);
   };
 
   const handleLogoutTeacher = () => {
     setTeacherToken(null);
-    setTursoStudents([]);
     setSyncError(null);
   };
 
-  const handleSelectTursoStudent = (student: TursoStudentRecord) => {
+  const handleSelectStudent = (idToSelect: string) => {
+    const target = students.find((s) => s.id === idToSelect);
+    if (!target) return;
     skipNextAutoSyncRef.current = true;
-    setStudentId(student.id);
-    setStudentName(student.studentName);
-    setAllRecords(student.allRecords);
-    setBannerMessage(`Rekod murid "${student.studentName}" dimuatkan daripada Turso.`);
+    setActiveStudentId(target.id);
+    setBannerMessage(`Profil murid "${target.studentName}" dipilih.`);
   };
 
-  const handleCreateTursoStudent = async (newName: string) => {
-    if (!teacherToken) return;
-    const cleanName = newName.trim();
+  const handleCreateStudent = async (newName: string) => {
+    const cleanName = newName.trim().slice(0, 80);
     if (!cleanName) return;
+
     const newId = slugifyStudentId(cleanName);
-    const freshRecords: Record<BarisType, Record<string, RecordSymbol>> = {
-      fathah: {},
-      kasrah: {},
-      dhommah: {},
+    const freshStudent: TursoStudentRecord = {
+      id: newId,
+      studentName: cleanName,
+      allRecords: createEmptyRecords(),
+      updatedAt: new Date().toISOString(),
     };
+
     skipNextAutoSyncRef.current = true;
-    setStudentId(newId);
-    setStudentName(cleanName);
-    setAllRecords(freshRecords);
-    await syncStudentToTurso(teacherToken, newId, cleanName, freshRecords);
-    setBannerMessage(`Profil murid "${cleanName}" ditambah ke Turso.`);
+    setStudents((prev) => [freshStudent, ...prev]);
+    setActiveStudentId(newId);
+
+    if (dbReady && teacherToken) {
+      await syncStudentToTurso(teacherToken, newId, cleanName, freshStudent.allRecords);
+      setBannerMessage(`Profil murid "${cleanName}" didaftarkan dan disimpan ke Turso.`);
+    } else {
+      setBannerMessage(`Profil murid "${cleanName}" berjaya ditambah dan diaktifkan.`);
+    }
   };
 
-  const handleDeleteTursoStudent = async (idToDelete: string) => {
-    if (!teacherToken) return;
-    setSyncBusy(true);
-    setSyncError(null);
-    const res = await deleteTursoStudent(teacherToken, idToDelete);
-    setSyncBusy(false);
+  const handleDeleteStudent = async (idToDelete: string) => {
+    if (students.length <= 1) return;
+    const target = students.find((s) => s.id === idToDelete);
 
-    if (!res.ok) {
-      if (res.unauthorized) setTeacherToken(null);
-      setSyncError(res.error || 'Gagal memadam rekod.');
-      return;
-    }
-
-    const remaining = tursoStudents.filter((s) => s.id !== idToDelete);
-    setTursoStudents(remaining);
-
-    if (studentId === idToDelete) {
-      if (remaining.length > 0) {
-        const next = remaining[0];
-        skipNextAutoSyncRef.current = true;
-        setStudentId(next.id);
-        setStudentName(next.studentName);
-        setAllRecords(next.allRecords);
-      } else {
-        skipNextAutoSyncRef.current = true;
-        setStudentId('murid-1');
-        setStudentName('Murid 1');
-        setAllRecords(EMPTY_RECORDS);
+    if (dbReady && teacherToken) {
+      setSyncBusy(true);
+      setSyncError(null);
+      const res = await deleteTursoStudent(teacherToken, idToDelete);
+      setSyncBusy(false);
+      if (!res.ok) {
+        if (res.unauthorized) setTeacherToken(null);
+        setSyncError(res.error || 'Gagal memadam rekod.');
+        return;
       }
     }
+
+    const remaining = students.filter((s) => s.id !== idToDelete);
+    if (remaining.length === 0) return;
+
+    setStudents(remaining);
+    if (activeStudentId === idToDelete) {
+      skipNextAutoSyncRef.current = true;
+      setActiveStudentId(remaining[0].id);
+    }
+    if (target) {
+      setBannerMessage(`Rekod murid "${target.studentName}" telah dipadam.`);
+    }
+  };
+
+  const handleRenameActiveStudent = (rawName: string) => {
+    const nextName = rawName.slice(0, 80);
+    const now = new Date().toISOString();
+    setStudents((prev) =>
+      prev.map((s) =>
+        s.id === studentId ? { ...s, studentName: nextName, updatedAt: now } : s
+      )
+    );
+  };
+
+  const handleQuickAddSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickAddName.trim();
+    if (!trimmed) return;
+    void handleCreateStudent(trimmed);
+    setQuickAddName('');
+    setShowQuickAdd(false);
+  };
+
+  const updateActiveRecords = (updater: (prev: AllBarisRecords) => AllBarisRecords) => {
+    const now = new Date().toISOString();
+    setStudents((prev) =>
+      prev.map((s) =>
+        s.id === studentId
+          ? { ...s, allRecords: updater(s.allRecords), updatedAt: now }
+          : s
+      )
+    );
   };
 
   const handleCompleteAssessment = (results: Record<string, RecordSymbol>) => {
-    setAllRecords((prev) => ({
+    updateActiveRecords((prev) => ({
       ...prev,
       [activeBaris]: results,
     }));
@@ -278,7 +370,7 @@ export default function App() {
     const weak = values.filter((v) => v === 'X' || v === 'U').length;
 
     setBannerMessage(
-      `Ujian ${BARIS_INFO[activeBaris].label} (Ya' → Alif) selesai: ${mastered} huruf dikuasai dan ${weak} huruf dikenal pasti untuk latih tubi.`
+      `Ujian ${BARIS_INFO[activeBaris].label} (${studentName || 'Murid'}) selesai: ${mastered} huruf dikuasai dan ${weak} huruf dikenal pasti untuk latih tubi.`
     );
     setActiveView('drill');
   };
@@ -287,13 +379,13 @@ export default function App() {
     updated: Record<string, RecordSymbol>,
     silent?: boolean
   ) => {
-    setAllRecords((prev) => ({
+    updateActiveRecords((prev) => ({
       ...prev,
       [activeBaris]: updated,
     }));
     if (!silent) {
       setBannerMessage(
-        `Rekod latih tubi bagi Baris ${BARIS_INFO[activeBaris].label} telah dikemaskini.`
+        `Rekod latih tubi bagi Baris ${BARIS_INFO[activeBaris].label} (${studentName || 'Murid'}) telah dikemaskini.`
       );
     }
   };
@@ -303,7 +395,7 @@ export default function App() {
     letterId: string,
     symbol: RecordSymbol
   ) => {
-    setAllRecords((prev) => ({
+    updateActiveRecords((prev) => ({
       ...prev,
       [baris]: {
         ...prev[baris],
@@ -313,11 +405,13 @@ export default function App() {
   };
 
   const handleResetBaris = (baris: BarisType) => {
-    setAllRecords((prev) => ({
+    updateActiveRecords((prev) => ({
       ...prev,
       [baris]: {},
     }));
-    setBannerMessage(`Rekod Baris ${BARIS_INFO[baris].label} telah diset semula.`);
+    setBannerMessage(
+      `Rekod Baris ${BARIS_INFO[baris].label} (${studentName || 'Murid'}) telah diset semula.`
+    );
   };
 
   const currentBarisRecords = allRecords[activeBaris];
@@ -419,7 +513,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Workspace Category Toolbar (Baris Fathah / Kasrah / Dhommah + Audio Control) */}
+      {/* Workspace Category & Student Switcher Toolbar */}
       <section className="border-b border-slate-200 bg-white/70">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 sm:px-6 py-3.5">
           {/* Interactive Baris Segmented Control */}
@@ -452,11 +546,73 @@ export default function App() {
             </div>
           </div>
 
-          {/* Quiet Unboxed Student Metadata + Audio Mute Control */}
-          <div className="flex items-center gap-4 text-xs text-slate-600">
-            <div className="hidden sm:flex items-center gap-2">
-              <span className="font-medium text-slate-800">{studentName}</span>
-              <span aria-hidden="true">·</span>
+          {/* Student Switcher, Quick-Add, Quiet Progress Metadata & Audio Control */}
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="toolbar-student-select" className="sr-only">
+                Pilih murid aktif
+              </label>
+              <div className="relative flex items-center">
+                <Users className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+                <select
+                  id="toolbar-student-select"
+                  value={studentId}
+                  onChange={(e) => handleSelectStudent(e.target.value)}
+                  className="rounded-lg border border-slate-200 bg-white pl-8 pr-7 py-1.5 text-xs font-semibold text-slate-800 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600 max-w-[170px] truncate"
+                >
+                  {students.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.studentName.trim() || 'Murid'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {!showQuickAdd ? (
+                <button
+                  type="button"
+                  onClick={() => setShowQuickAdd(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-50 hover:border-teal-200 transition-colors whitespace-nowrap shrink-0"
+                  title="Tambah nama murid baharu"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  <span>Murid</span>
+                </button>
+              ) : (
+                <form onSubmit={handleQuickAddSubmit} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={quickAddName}
+                    onChange={(e) => setQuickAddName(e.target.value)}
+                    placeholder="Nama murid baharu"
+                    aria-label="Nama murid baharu"
+                    maxLength={80}
+                    autoFocus
+                    className="rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600 w-36 sm:w-44"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!quickAddName.trim()}
+                    className="rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Tambah
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowQuickAdd(false);
+                      setQuickAddName('');
+                    }}
+                    aria-label="Batal tambah murid"
+                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:text-slate-800 transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className="hidden lg:flex items-center gap-2">
               <span className="tabular-nums">{masteredCount}/28 dikuasai</span>
               {weakCount > 0 && (
                 <>
@@ -547,9 +703,13 @@ export default function App() {
 
         {activeView === 'records' && (
           <RecordSheetView
+            students={students}
             studentId={studentId}
             studentName={studentName}
-            onChangeStudentName={setStudentName}
+            onChangeStudentName={handleRenameActiveStudent}
+            onSelectStudent={handleSelectStudent}
+            onCreateStudent={handleCreateStudent}
+            onDeleteStudent={handleDeleteStudent}
             activeBaris={activeBaris}
             allRecords={allRecords}
             onUpdateSymbol={handleUpdateSingleSymbol}
@@ -567,14 +727,10 @@ export default function App() {
             dbReady={dbReady}
             authStatus={authStatus}
             isAuthenticated={Boolean(teacherToken)}
-            tursoStudents={tursoStudents}
             syncBusy={syncBusy}
             syncError={syncError}
             onAuthSuccess={handleTeacherAuthenticated}
             onLogoutTeacher={handleLogoutTeacher}
-            onSelectTursoStudent={handleSelectTursoStudent}
-            onCreateTursoStudent={handleCreateTursoStudent}
-            onDeleteTursoStudent={handleDeleteTursoStudent}
             onManualSync={() => {
               if (teacherToken) {
                 void syncStudentToTurso(teacherToken, studentId, studentName, allRecords);

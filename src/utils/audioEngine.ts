@@ -31,12 +31,14 @@ function toKeywordSlug(keyword: string): string {
     .replace(/^_|_$/g, '');
 }
 
+const AUDIO_BASE_URL = (import.meta.env.BASE_URL || './').replace(/\/?$/, '/');
+
 export function getLetterAudioUrl(letterId: string, baris: BarisType): string {
-  return `/assets/audio/letters/${encodeURIComponent(letterId)}_${encodeURIComponent(baris)}.mp3`;
+  return `${AUDIO_BASE_URL}assets/audio/letters/${encodeURIComponent(letterId)}_${encodeURIComponent(baris)}.mp3`;
 }
 
 export function getKeywordAudioUrl(keyword: string): string {
-  return `/assets/audio/keywords/${encodeURIComponent(toKeywordSlug(keyword))}.mp3`;
+  return `${AUDIO_BASE_URL}assets/audio/keywords/${encodeURIComponent(toKeywordSlug(keyword))}.mp3`;
 }
 
 function stopActiveSpeech(): void {

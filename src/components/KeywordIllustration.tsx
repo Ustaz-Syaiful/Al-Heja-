@@ -80,7 +80,11 @@ export const KeywordIllustration: React.FC<KeywordIllustrationProps> = ({
   const rawId = useId();
   const uid = rawId.replace(/:/g, '');
   const key = keyword.toUpperCase().trim();
-  const imageSrc = KEYWORD_IMAGE_MAP[key];
+  const rawImageSrc = KEYWORD_IMAGE_MAP[key];
+  const baseUrl = (import.meta.env.BASE_URL || './').replace(/\/?$/, '/');
+  const imageSrc = rawImageSrc
+    ? `${baseUrl}${rawImageSrc.replace(/^\//, '')}`
+    : undefined;
   const [imgFailed, setImgFailed] = useState<boolean>(false);
 
   if (imageSrc && !imgFailed) {

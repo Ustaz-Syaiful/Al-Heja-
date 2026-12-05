@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Volume2, VolumeX, CheckCircle2 } from 'lucide-react';
 import {
   BARIS_INFO,
@@ -9,12 +9,23 @@ import { StudyMode } from './components/StudyMode';
 import { AssessmentMode } from './components/AssessmentMode';
 import { DrillSetupAndSession } from './components/DrillSetupAndSession';
 import { RecordSheetView } from './components/RecordSheetView';
+import {
+  AuthStatusResponse,
+  checkBackendHealth,
+  deleteTursoStudent,
+  fetchAuthStatus,
+  fetchTursoStudents,
+  saveTursoStudent,
+  slugifyStudentId,
+  TursoStudentRecord,
+} from './utils/tursoSync';
 
 type AppView = 'study' | 'assessment' | 'drill' | 'records';
 
 const STORAGE_KEY = 'modul_al_heja_state_v1';
 
 interface PersistedState {
+  studentId: string;
   studentName: string;
   allRecords: Record<BarisType, Record<string, RecordSymbol>>;
 }
@@ -27,13 +38,14 @@ const EMPTY_RECORDS: Record<BarisType, Record<string, RecordSymbol>> = {
 
 function loadInitialState(): PersistedState {
   if (typeof window === 'undefined') {
-    return { studentName: 'Murid 1', allRecords: EMPTY_RECORDS };
+    return { studentId: 'murid-1', studentName: 'Murid 1', allRecords: EMPTY_RECORDS };
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
       return {
+        studentId: parsed.studentId || 'murid-1',
         studentName: parsed.studentName || 'Murid 1',
         allRecords: {
           fathah: parsed.allRecords?.fathah || {},
@@ -45,13 +57,14 @@ function loadInitialState(): PersistedState {
   } catch {
     // Ignore storage read errors
   }
-  return { studentName: 'Murid 1', allRecords: EMPTY_RECORDS };
+  return { studentId: 'murid-1', studentName: 'Murid 1', allRecords: EMPTY_RECORDS };
 }
 
 export default function App() {
   const [initialState] = useState<PersistedState>(() => loadInitialState());
   const [activeView, setActiveView] = useState<AppView>('study');
   const [activeBaris, setActiveBaris] = useState<BarisType>('fathah');
+  const [studentId, setStudentId] = useState<string>(initialState.studentId);
   const [studentName, setStudentName] = useState<string>(initialState.studentName);
   const [allRecords, setAllRecords] = useState<Record<BarisType, Record<string, RecordSymbol>>>(
     initialState.allRecords
@@ -59,21 +72,200 @@ export default function App() {
   const [muted, setMuted] = useState<boolean>(false);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
+  // Turso cloud sync state (auth token stays in React memory only)
+  const [dbReady, setDbReady] = useState<boolean>(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [teacherToken, setTeacherToken] = useState<string | null>(null);
+  const [tursoStudents, setTursoStudents] = useState<TursoStudentRecord[]>([]);
+  const [syncBusy, setSyncBusy] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const skipNextAutoSyncRef = useRef<boolean>(false);
+
   useEffect(() => {
     try {
-      const payload: PersistedState = { studentName, allRecords };
+      const payload: PersistedState = { studentId, studentName, allRecords };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage write errors
     }
-  }, [studentName, allRecords]);
+  }, [studentId, studentName, allRecords]);
 
-  // Preload browser speechSynthesis voices cleanly
+  // Preload browser speechSynthesis voices cleanly & check if Turso backend is ready
   useEffect(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.getVoices();
     }
+    let mounted = true;
+    checkBackendHealth().then(async (health) => {
+      if (!mounted) return;
+      setDbReady(health.dbReady);
+      if (health.dbReady) {
+        const status = await fetchAuthStatus();
+        if (mounted && status) {
+          setAuthStatus(status);
+        }
+      }
+    });
+    return () => {
+      mounted = false;
+    };
   }, []);
+
+  const syncStudentToTurso = useCallback(
+    async (
+      token: string,
+      id: string,
+      name: string,
+      recordsPayload: Record<BarisType, Record<string, RecordSymbol>>
+    ) => {
+      const trimmedName = name.trim() || 'Murid 1';
+      setSyncBusy(true);
+      setSyncError(null);
+      const res = await saveTursoStudent(token, id, trimmedName, recordsPayload);
+      setSyncBusy(false);
+
+      if ('error' in res) {
+        if (res.unauthorized) {
+          setTeacherToken(null);
+        }
+        setSyncError(res.error);
+        return;
+      }
+
+      setTursoStudents((prev) => {
+        const exists = prev.some((s) => s.id === res.student.id);
+        if (exists) {
+          return prev.map((s) => (s.id === res.student.id ? res.student : s));
+        }
+        return [res.student, ...prev];
+      });
+    },
+    []
+  );
+
+  // Debounced automatic save to Turso when signed in and records/name change
+  useEffect(() => {
+    if (!dbReady || !teacherToken) return;
+    if (skipNextAutoSyncRef.current) {
+      skipNextAutoSyncRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncStudentToTurso(teacherToken, studentId, studentName, allRecords);
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [dbReady, teacherToken, studentId, studentName, allRecords, syncStudentToTurso]);
+
+  const handleTeacherAuthenticated = async (token: string) => {
+    setTeacherToken(token);
+    setAuthStatus({ configured: true, mode: authStatus?.mode === 'env' ? 'env' : 'claimed' });
+    setSyncBusy(true);
+    setSyncError(null);
+
+    const listRes = await fetchTursoStudents(token);
+    if ('error' in listRes) {
+      setSyncBusy(false);
+      if (listRes.unauthorized) {
+        setTeacherToken(null);
+      }
+      setSyncError(listRes.error);
+      return;
+    }
+
+    const students = listRes.students;
+    if (students.length === 0) {
+      // Seed Turso with the active local student record
+      await syncStudentToTurso(token, studentId, studentName, allRecords);
+      return;
+    }
+
+    setTursoStudents(students);
+    const matching = students.find((s) => s.id === studentId);
+    const hasLocalProgress =
+      Object.keys(allRecords.fathah).length > 0 ||
+      Object.keys(allRecords.kasrah).length > 0 ||
+      Object.keys(allRecords.dhommah).length > 0;
+
+    if (matching) {
+      skipNextAutoSyncRef.current = true;
+      setStudentId(matching.id);
+      setStudentName(matching.studentName);
+      setAllRecords(matching.allRecords);
+    } else if (!hasLocalProgress) {
+      const first = students[0];
+      skipNextAutoSyncRef.current = true;
+      setStudentId(first.id);
+      setStudentName(first.studentName);
+      setAllRecords(first.allRecords);
+    } else {
+      await syncStudentToTurso(token, studentId, studentName, allRecords);
+    }
+    setSyncBusy(false);
+  };
+
+  const handleLogoutTeacher = () => {
+    setTeacherToken(null);
+    setTursoStudents([]);
+    setSyncError(null);
+  };
+
+  const handleSelectTursoStudent = (student: TursoStudentRecord) => {
+    skipNextAutoSyncRef.current = true;
+    setStudentId(student.id);
+    setStudentName(student.studentName);
+    setAllRecords(student.allRecords);
+    setBannerMessage(`Rekod murid "${student.studentName}" dimuatkan daripada Turso.`);
+  };
+
+  const handleCreateTursoStudent = async (newName: string) => {
+    if (!teacherToken) return;
+    const cleanName = newName.trim();
+    if (!cleanName) return;
+    const newId = slugifyStudentId(cleanName);
+    const freshRecords: Record<BarisType, Record<string, RecordSymbol>> = {
+      fathah: {},
+      kasrah: {},
+      dhommah: {},
+    };
+    skipNextAutoSyncRef.current = true;
+    setStudentId(newId);
+    setStudentName(cleanName);
+    setAllRecords(freshRecords);
+    await syncStudentToTurso(teacherToken, newId, cleanName, freshRecords);
+    setBannerMessage(`Profil murid "${cleanName}" ditambah ke Turso.`);
+  };
+
+  const handleDeleteTursoStudent = async (idToDelete: string) => {
+    if (!teacherToken) return;
+    setSyncBusy(true);
+    setSyncError(null);
+    const res = await deleteTursoStudent(teacherToken, idToDelete);
+    setSyncBusy(false);
+
+    if (!res.ok) {
+      if (res.unauthorized) setTeacherToken(null);
+      setSyncError(res.error || 'Gagal memadam rekod.');
+      return;
+    }
+
+    const remaining = tursoStudents.filter((s) => s.id !== idToDelete);
+    setTursoStudents(remaining);
+
+    if (studentId === idToDelete) {
+      if (remaining.length > 0) {
+        const next = remaining[0];
+        skipNextAutoSyncRef.current = true;
+        setStudentId(next.id);
+        setStudentName(next.studentName);
+        setAllRecords(next.allRecords);
+      } else {
+        skipNextAutoSyncRef.current = true;
+        setStudentId('murid-1');
+        setStudentName('Murid 1');
+        setAllRecords(EMPTY_RECORDS);
+      }
+    }
+  };
 
   const handleCompleteAssessment = (results: Record<string, RecordSymbol>) => {
     setAllRecords((prev) => ({
@@ -355,6 +547,7 @@ export default function App() {
 
         {activeView === 'records' && (
           <RecordSheetView
+            studentId={studentId}
             studentName={studentName}
             onChangeStudentName={setStudentName}
             activeBaris={activeBaris}
@@ -370,6 +563,22 @@ export default function App() {
               setActiveBaris(b);
               setBannerMessage(null);
               setActiveView('assessment');
+            }}
+            dbReady={dbReady}
+            authStatus={authStatus}
+            isAuthenticated={Boolean(teacherToken)}
+            tursoStudents={tursoStudents}
+            syncBusy={syncBusy}
+            syncError={syncError}
+            onAuthSuccess={handleTeacherAuthenticated}
+            onLogoutTeacher={handleLogoutTeacher}
+            onSelectTursoStudent={handleSelectTursoStudent}
+            onCreateTursoStudent={handleCreateTursoStudent}
+            onDeleteTursoStudent={handleDeleteTursoStudent}
+            onManualSync={() => {
+              if (teacherToken) {
+                void syncStudentToTurso(teacherToken, studentId, studentName, allRecords);
+              }
             }}
           />
         )}

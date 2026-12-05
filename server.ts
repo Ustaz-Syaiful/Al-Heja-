@@ -1,10 +1,25 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  claimFirstTeacherPasscode,
+  deleteStudentRecord,
+  getAuthStatus,
+  getTursoDb,
+  isTursoConfigured,
+  issueTeacherToken,
+  listStudentRecords,
+  sanitizeAllBarisRecords,
+  sanitizeStudentId,
+  sanitizeStudentName,
+  upsertStudentRecord,
+  verifyTeacherPasscode,
+  verifyTeacherToken,
+} from './server/tursoDb.ts';
 
 type BarisKey = 'fathah' | 'kasrah' | 'dhommah';
 
@@ -307,8 +322,173 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
+  app.use('/api', express.json({ limit: '64kb' }));
+
+  const allowedOrigin = process.env.ALLOWED_ORIGIN?.trim() || '';
+  if (allowedOrigin) {
+    app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+      const reqOrigin = req.headers.origin;
+      if (reqOrigin && reqOrigin === allowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    });
+  }
+
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, ttsReady: Boolean(ttsAi) });
+    res.json({
+      ok: true,
+      ttsReady: Boolean(ttsAi),
+      dbReady: isTursoConfigured(),
+    });
+  });
+
+  const requireTeacherAuth = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const valid = await verifyTeacherToken(db, req.headers.authorization);
+      if (!valid) {
+        res.status(401).json({ error: 'Sesi guru tidak sah atau telah tamat tempoh.' });
+        return;
+      }
+      next();
+    } catch (err) {
+      console.error('Auth verification error:', err);
+      res.status(500).json({ error: 'Gagal mengesahkan sesi guru.' });
+    }
+  };
+
+  app.get('/api/auth/status', async (_req: Request, res: Response) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const status = await getAuthStatus(db);
+      res.json(status);
+    } catch (err) {
+      console.error('Auth status error:', err);
+      res.status(500).json({ error: 'Gagal menyemak status pengesahan.' });
+    }
+  });
+
+  app.post('/api/auth/setup', async (req: Request, res: Response) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+      const outcome = await claimFirstTeacherPasscode(db, passcode);
+      if (outcome === 'invalid') {
+        res.status(400).json({ error: 'Kata laluan mestilah sekurang-kurangnya 4 aksara.' });
+        return;
+      }
+      if (outcome === 'already_configured') {
+        res.status(409).json({ error: 'Kata laluan guru sudah ditetapkan sebelum ini.' });
+        return;
+      }
+      const session = await issueTeacherToken(db);
+      res.json(session);
+    } catch (err) {
+      console.error('Auth setup error:', err);
+      res.status(500).json({ error: 'Gagal menetapkan kata laluan guru.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+      const valid = await verifyTeacherPasscode(db, passcode);
+      if (!valid) {
+        res.status(401).json({ error: 'Kata laluan guru tidak tepat.' });
+        return;
+      }
+      const session = await issueTeacherToken(db);
+      res.json(session);
+    } catch (err) {
+      console.error('Auth login error:', err);
+      res.status(500).json({ error: 'Gagal log masuk.' });
+    }
+  });
+
+  app.get('/api/students', requireTeacherAuth, async (_req: Request, res: Response) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const students = await listStudentRecords(db);
+      res.json({ students });
+    } catch (err) {
+      console.error('List students error:', err);
+      res.status(500).json({ error: 'Gagal memuat turun rekod murid.' });
+    }
+  });
+
+  app.put('/api/students/:id', requireTeacherAuth, async (req: Request, res: Response) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const id = sanitizeStudentId(req.params.id);
+      const studentName = sanitizeStudentName(req.body?.studentName);
+      if (!id || !studentName) {
+        res.status(400).json({ error: 'ID atau nama murid tidak sah.' });
+        return;
+      }
+      const allRecords = sanitizeAllBarisRecords(req.body?.allRecords);
+      const student = await upsertStudentRecord(db, id, studentName, allRecords);
+      res.json({ student });
+    } catch (err) {
+      console.error('Upsert student error:', err);
+      res.status(500).json({ error: 'Gagal menyimpan rekod murid ke Turso.' });
+    }
+  });
+
+  app.delete('/api/students/:id', requireTeacherAuth, async (req: Request, res: Response) => {
+    try {
+      const db = await getTursoDb();
+      if (!db) {
+        res.status(503).json({ error: 'Pangkalan data Turso belum dikonfigurasi.' });
+        return;
+      }
+      const id = sanitizeStudentId(req.params.id);
+      if (!id) {
+        res.status(400).json({ error: 'ID murid tidak sah.' });
+        return;
+      }
+      const deleted = await deleteStudentRecord(db, id);
+      res.json({ deleted });
+    } catch (err) {
+      console.error('Delete student error:', err);
+      res.status(500).json({ error: 'Gagal memadam rekod murid.' });
+    }
   });
 
   app.get('/api/tts', async (req: Request, res: Response) => {

@@ -1,0 +1,6 @@
+{
+  "name": "Modul Al-Heja",
+  "description": "Aplikasi web flash card interaktif huruf hija'iyyah mengikut kaedah Modul Al-Heja (Fathah, Kasrah, Dhommah) dengan audio sebutan, ilustrasi, ujian 5 saat Ya' ke Alif, dan latih tubi berselang-seli rawak.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

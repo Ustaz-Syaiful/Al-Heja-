@@ -360,10 +360,25 @@ export default function App() {
   };
 
   const handleCompleteAssessment = (results: Record<string, RecordSymbol>) => {
-    updateActiveRecords((prev) => ({
-      ...prev,
-      [activeBaris]: results,
-    }));
+    updateActiveRecords((prev) => {
+      const prevBaris = prev[activeBaris];
+      const merged: Record<string, RecordSymbol> = {};
+      for (const [letterId, sym] of Object.entries(results)) {
+        if (sym === 'X') {
+          const hadMasteredBefore =
+            prevBaris[letterId] === '/' ||
+            prevBaris[letterId] === 'M' ||
+            prevBaris[letterId] === 'U';
+          merged[letterId] = hadMasteredBefore ? 'U' : 'X';
+        } else {
+          merged[letterId] = sym;
+        }
+      }
+      return {
+        ...prev,
+        [activeBaris]: merged,
+      };
+    });
 
     const values = Object.values(results);
     const mastered = values.filter((v) => v === '/' || v === 'M').length;

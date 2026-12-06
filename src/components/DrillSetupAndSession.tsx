@@ -254,7 +254,9 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
   const startDrillSession = () => {
     if (tickedIds.length === 0) return;
     const batches = buildLetterBatches(tickedIds);
-    const initialUlang = tickedIds.filter((id) => records[id] === 'U');
+    const initialUlang = tickedIds.filter(
+      (id) => records[id] === 'U' || records[id] === '/' || records[id] === 'M'
+    );
     lastTargetIdRef.current = null;
     lastReinforcementIdRef.current = null;
     setSessionBatches(batches);
@@ -529,6 +531,13 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
           } else {
             updatedRecords[letter.id] = sessionUlangIds.includes(letter.id) ? 'U' : 'X';
           }
+        } else if (
+          st &&
+          st.history.length > 0 &&
+          st.history[st.history.length - 1] === 'wrong' &&
+          sessionUlangIds.includes(letter.id)
+        ) {
+          updatedRecords[letter.id] = 'U';
         } else if (demotedUlangIds.includes(letter.id)) {
           updatedRecords[letter.id] = 'U';
         }

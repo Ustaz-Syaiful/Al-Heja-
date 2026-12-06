@@ -75,46 +75,32 @@ function buildLetterBatches(selectedIds: string[]): HijaiyyahLetter[][] {
   return batches;
 }
 
-function insertUlangLetterIntoNextBatches(
+function insertLetterIntoNextBatchesAlphabetically(
   batches: HijaiyyahLetter[][],
   activeBatchIdx: number,
-  ulangLetter: HijaiyyahLetter,
-  existingUlangIds: string[],
+  letterToInsert: HijaiyyahLetter,
   allowIfInCurrentBatch = false
 ): HijaiyyahLetter[][] {
   const completedAndCurrent = batches.slice(0, activeBatchIdx + 1);
   const upcomingBatches = batches.slice(activeBatchIdx + 1);
   const upcomingFlat = upcomingBatches.flat();
 
-  // Do not duplicate if already queued in upcoming batches (or current batch unless requeueing)
+  // Do not duplicate if already queued in upcoming batches (or current batch unless carrying forward)
   if (
-    (!allowIfInCurrentBatch && batches[activeBatchIdx]?.some((l) => l.id === ulangLetter.id)) ||
-    upcomingFlat.some((l) => l.id === ulangLetter.id)
+    (!allowIfInCurrentBatch && batches[activeBatchIdx]?.some((l) => l.id === letterToInsert.id)) ||
+    upcomingFlat.some((l) => l.id === letterToInsert.id)
   ) {
     return batches;
   }
 
-  let newUpcomingFlat: HijaiyyahLetter[];
-  const nextBatch = upcomingBatches[0];
-
-  if (!nextBatch) {
-    newUpcomingFlat = [ulangLetter];
-  } else if (nextBatch.length < BATCH_SIZE) {
-    // Next batch has room (< 3 letters): place Ulang letter directly together with it
-    const rest = upcomingBatches.slice(1).flat();
-    newUpcomingFlat = [...nextBatch, ulangLetter, ...rest];
-  } else {
-    // Next batch already has 3 letters: keep existing Ulang letters at the front of upcoming
-    // followed by the new Ulang letter so it is drilled in the very next group
-    const existingUlangSet = new Set(existingUlangIds);
-    const frontUlang = upcomingFlat.filter((l) => existingUlangSet.has(l.id));
-    const otherUpcoming = upcomingFlat.filter((l) => !existingUlangSet.has(l.id));
-    newUpcomingFlat = [...frontUlang, ulangLetter, ...otherUpcoming];
-  }
+  // Merge into upcoming letters and sort strictly by Hijaiyyah alphabetical order (Alif -> Ya')
+  const mergedUpcoming = [...upcomingFlat, letterToInsert].sort(
+    (a, b) => a.order - b.order
+  );
 
   const rechunkedUpcoming: HijaiyyahLetter[][] = [];
-  for (let i = 0; i < newUpcomingFlat.length; i += BATCH_SIZE) {
-    rechunkedUpcoming.push(newUpcomingFlat.slice(i, i + BATCH_SIZE));
+  for (let i = 0; i < mergedUpcoming.length; i += BATCH_SIZE) {
+    rechunkedUpcoming.push(mergedUpcoming.slice(i, i + BATCH_SIZE));
   }
 
   return [...completedAndCurrent, ...rechunkedUpcoming];
@@ -368,16 +354,15 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
         setDemotedUlangIds(nextDemoted);
         setSessionUlangIds(nextSessionUlang);
 
-        nextBatches = insertUlangLetterIntoNextBatches(
+        nextBatches = insertLetterIntoNextBatchesAlphabetically(
           sessionBatches,
           activeBatchIndex,
           currentCard.letter,
-          nextSessionUlang,
           false
         );
         setSessionBatches(nextBatches);
 
-        notice = `Huruf ${currentCard.letter.name} direkod sebagai Ulang (U) dan dimasukkan ke Kumpulan ${activeBatchIndex + 2}.`;
+        notice = `Huruf ${currentCard.letter.name} direkod sebagai Ulang (U) dan dimasukkan ke kumpulan seterusnya mengikut susunan abjad.`;
         onUpdateRecords(nextRecords, true);
       } else if (currentCard.role === 'target') {
         const curStat = drillStats[key] || { history: [] };
@@ -392,33 +377,38 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
         setDrillStats(nextStats);
 
         // Rule 2: Each focus letter is tested max 5 times total.
-        // Final record is determined on the 5th test:
-        // - Menguasai on 5th test -> 'M' (even if earlier attempts had misses)
-        // - Tidak Menguasai on 5th test -> 'U' (requeued to next group if upcoming exists) for ulang letters, or 'X' otherwise
+        // On the 5th test:
+        // - Menguasai -> 'M'
+        // - Tidak Menguasai -> 'U' (if ulang letter) or 'X', and carry forward alphabetically to the next group if one exists
         if (nextHistory.length >= MAX_ATTEMPTS_PER_LETTER) {
           if (isCorrect) {
             nextRecords = { ...records, [letterId]: 'M' };
             onUpdateRecords(nextRecords, true);
           } else {
             const isUlangOrigin = sessionUlangIds.includes(letterId);
+            const hasUpcomingBatch = activeBatchIndex + 1 < sessionBatches.length;
+
             if (isUlangOrigin) {
               nextRecords = { ...records, [letterId]: 'U' };
-              if (activeBatchIndex + 1 < sessionBatches.length) {
-                nextBatches = insertUlangLetterIntoNextBatches(
-                  sessionBatches,
-                  activeBatchIndex,
-                  currentCard.letter,
-                  sessionUlangIds,
-                  true
-                );
-                setSessionBatches(nextBatches);
-                notice = `Huruf ulangan ${currentCard.letter.name} tidak menguasai pada ujian ke-5; kekal Ulang (U) untuk Kumpulan ${activeBatchIndex + 2}.`;
-              } else {
-                notice = `Huruf ulangan ${currentCard.letter.name} tidak menguasai pada ujian ke-5 dan direkod sebagai Ulang (U).`;
-              }
             } else {
               nextRecords = { ...records, [letterId]: 'X' };
-              notice = `Huruf ${currentCard.letter.name} tidak menguasai pada ujian ke-5 dan direkod sebagai Tidak Menguasai (X).`;
+            }
+
+            if (hasUpcomingBatch) {
+              nextBatches = insertLetterIntoNextBatchesAlphabetically(
+                sessionBatches,
+                activeBatchIndex,
+                currentCard.letter,
+                true
+              );
+              setSessionBatches(nextBatches);
+              notice = isUlangOrigin
+                ? `Huruf ulangan ${currentCard.letter.name} tidak menguasai pada ujian ke-5; dimasukkan ke Kumpulan ${activeBatchIndex + 2} mengikut susunan abjad.`
+                : `Huruf ${currentCard.letter.name} tidak menguasai pada ujian ke-5 (X); dimasukkan ke Kumpulan ${activeBatchIndex + 2} mengikut susunan abjad.`;
+            } else {
+              notice = isUlangOrigin
+                ? `Huruf ulangan ${currentCard.letter.name} tidak menguasai pada ujian ke-5 dan direkod sebagai Ulang (U).`
+                : `Huruf ${currentCard.letter.name} tidak menguasai pada ujian ke-5 dan direkod sebagai Tidak Menguasai (X).`;
             }
             onUpdateRecords(nextRecords, true);
           }
@@ -819,8 +809,12 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       const nextNum = completedBatchIdx + 2;
       const completedLetters = sessionBatches[completedBatchIdx] || [];
       const nextLetters = sessionBatches[completedBatchIdx + 1] || [];
+      const completedLetterIds = new Set(completedLetters.map((l) => l.id));
       const nextHasUlang = nextLetters.some(
         (l) => sessionUlangIds.includes(l.id) || records[l.id] === 'U'
+      );
+      const nextHasCarriedFailed = nextLetters.some(
+        (l) => completedLetterIds.has(l.id) && records[l.id] === 'X'
       );
       const nextPendingIds = new Set(
         sessionBatches.slice(completedBatchIdx + 1).flat().map((l) => l.id)
@@ -869,7 +863,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                   <>
                     Kesemua {completedLetters.length} huruf dalam Kumpulan {completedNum} telah diuji sebanyak{' '}
                     <strong>{MAX_ATTEMPTS_PER_LETTER} kali</strong>.{' '}
-                    {failedCount} huruf yang belum menguasai pada ujian ke-{MAX_ATTEMPTS_PER_LETTER} direkodkan mengikut status (<strong>X</strong> atau <strong>U</strong>).
+                    {failedCount} huruf yang belum menguasai pada ujian ke-{MAX_ATTEMPTS_PER_LETTER} dibawa ke Kumpulan {nextNum} mengikut susunan abjad.
                   </>
                 )}
               </p>
@@ -920,16 +914,16 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                 ))}
               </div>
 
-              {/* Next Group Preview (including any Ulang letters) */}
+              {/* Next Group Preview (sorted alphabetically, including any carried-forward X or U letters) */}
               {nextLetters.length > 0 && (
                 <div className="mt-6 rounded-xl border border-slate-200 bg-slate-50/80 p-4 text-left">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-bold uppercase tracking-wide text-slate-700">
-                      Seterusnya: Kumpulan {nextNum} ({nextLetters.length} huruf)
+                      Seterusnya: Kumpulan {nextNum} ({nextLetters.length} huruf · Susunan Abjad)
                     </p>
-                    {nextHasUlang && (
+                    {(nextHasUlang || nextHasCarriedFailed) && (
                       <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
-                        Termasuk Huruf Ulang (U)
+                        Termasuk Huruf Susulan
                       </span>
                     )}
                   </div>
@@ -937,13 +931,17 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                     {nextLetters.map((letter) => {
                       const isUlang =
                         sessionUlangIds.includes(letter.id) || records[letter.id] === 'U';
+                      const isCarriedX =
+                        !isUlang && completedLetterIds.has(letter.id) && records[letter.id] === 'X';
                       return (
                         <div
                           key={letter.id}
                           className={`flex items-center gap-2 rounded-xl border px-3 py-2 ${
                             isUlang
                               ? 'border-amber-300 bg-amber-50'
-                              : 'border-slate-200 bg-white'
+                              : isCarriedX
+                                ? 'border-red-200 bg-red-50/70'
+                                : 'border-slate-200 bg-white'
                           }`}
                         >
                           <span className="font-arabic text-2xl font-bold text-slate-900">
@@ -953,10 +951,18 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                             <p className="text-xs font-bold text-slate-900">{letter.name}</p>
                             <p
                               className={`text-[10px] font-semibold ${
-                                isUlang ? 'text-amber-800' : 'text-slate-500'
+                                isUlang
+                                  ? 'text-amber-800'
+                                  : isCarriedX
+                                    ? 'text-red-700'
+                                    : 'text-slate-500'
                               }`}
                             >
-                              {isUlang ? 'Ulang (U)' : 'Fokus Baharu'}
+                              {isUlang
+                                ? 'Ulang (U)'
+                                : isCarriedX
+                                  ? 'Tidak Menguasai (X)'
+                                  : 'Fokus Baharu'}
                             </p>
                           </div>
                         </div>
@@ -971,9 +977,9 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                         : '.'}
                     </p>
                   )}
-                  {nextHasUlang && (
+                  {(nextHasUlang || nextHasCarriedFailed) && (
                     <p className="mt-1.5 text-xs text-amber-900">
-                      Huruf yang direkodkan sebagai <strong>Ulang (U)</strong> dimasukkan bersekali dalam Kumpulan {nextNum} untuk dilatih tubi.
+                      Huruf yang tidak dikuasai atau perlu diulang daripada kumpulan sebelumnya dimasukkan ke dalam Kumpulan {nextNum} mengikut susunan abjad.
                     </p>
                   )}
                 </div>
@@ -1545,7 +1551,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                   3
                 </span>
                 <p>
-                  <strong className="text-slate-900">Keputusan Ujian Ke-5 &amp; Huruf Ulang (U):</strong> Jika pada kali ke-5 murid masih tidak menguasai, ia direkod sebagai <strong>Tidak Menguasai (X)</strong>; jika ia huruf ulangan (atau huruf dikuasai yang tersalah semasa latih tubi), ia direkod sebagai <strong>Ulang (U)</strong> untuk kumpulan seterusnya.
+                  <strong className="text-slate-900">Susunan Abjad Ke Kumpulan Seterusnya:</strong> Jika pada ujian ke-5 ada huruf yang tidak dikuasai (<strong>X</strong>) atau perlu diulang (<strong>U</strong>), huruf tersebut dimasukkan ke dalam kumpulan seterusnya mengikut susunan abjad (Alif → Ya&apos;).
                 </p>
               </div>
             </div>

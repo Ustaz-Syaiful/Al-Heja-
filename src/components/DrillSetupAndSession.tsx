@@ -55,13 +55,16 @@ interface DrillCardItem {
 }
 
 interface DrillLetterStat {
-  correct: number;
-  wrong: number;
+  history: ('correct' | 'wrong')[];
 }
 
 const DURATION_MS = 5000;
-const MASTERY_GOAL_PER_LETTER = 5;
+const MAX_ATTEMPTS_PER_LETTER = 5;
 const BATCH_SIZE = 3;
+
+function statKey(batchIdx: number, letterId: string): string {
+  return `${batchIdx}:${letterId}`;
+}
 
 function buildLetterBatches(selectedIds: string[]): HijaiyyahLetter[][] {
   const ordered = HIJAIYYAH_LETTERS.filter((l) => selectedIds.includes(l.id));
@@ -76,15 +79,16 @@ function insertUlangLetterIntoNextBatches(
   batches: HijaiyyahLetter[][],
   activeBatchIdx: number,
   ulangLetter: HijaiyyahLetter,
-  existingUlangIds: string[]
+  existingUlangIds: string[],
+  allowIfInCurrentBatch = false
 ): HijaiyyahLetter[][] {
   const completedAndCurrent = batches.slice(0, activeBatchIdx + 1);
   const upcomingBatches = batches.slice(activeBatchIdx + 1);
   const upcomingFlat = upcomingBatches.flat();
 
-  // Do not duplicate if already queued in current or upcoming batches
+  // Do not duplicate if already queued in upcoming batches (or current batch unless requeueing)
   if (
-    batches[activeBatchIdx]?.some((l) => l.id === ulangLetter.id) ||
+    (!allowIfInCurrentBatch && batches[activeBatchIdx]?.some((l) => l.id === ulangLetter.id)) ||
     upcomingFlat.some((l) => l.id === ulangLetter.id)
   ) {
     return batches;
@@ -162,6 +166,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
   const [revealCurrentHint, setRevealCurrentHint] = useState<boolean>(false);
   const [drillStats, setDrillStats] = useState<Record<string, DrillLetterStat>>({});
   const [demotedUlangIds, setDemotedUlangIds] = useState<string[]>([]);
+  const [sessionUlangIds, setSessionUlangIds] = useState<string[]>([]);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [totalRoundsCompleted, setTotalRoundsCompleted] = useState<number>(0);
 
@@ -210,17 +215,12 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       const pendingBatchIds = new Set(
         batches.slice(batchIdx).flat().map((l) => l.id)
       );
-      const completedBatchIds = new Set(
-        batches.slice(0, batchIdx).flat().map((l) => l.id)
-      );
 
-      // Mastered pool: letters recorded as '/' or 'M' (or finished in earlier groups) and not currently pending
+      // Mastered pool: letters recorded as '/' or 'M' and not currently pending in this or upcoming batches
       const masteredPool = HIJAIYYAH_LETTERS.filter(
         (l) =>
           !pendingBatchIds.has(l.id) &&
-          (recordsSnapshot[l.id] === '/' ||
-            recordsSnapshot[l.id] === 'M' ||
-            (completedBatchIds.has(l.id) && recordsSnapshot[l.id] !== 'U'))
+          (recordsSnapshot[l.id] === '/' || recordsSnapshot[l.id] === 'M')
       );
 
       // Step in 3-card cycle per batch: 0 -> Dikuasai (1/2), 1 -> Dikuasai (2/2), 2 -> Fokus (Tidak Dikuasai)
@@ -243,10 +243,11 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
         };
       }
 
-      // Target card from active batch (prioritize letters that haven't reached 5x mastery yet)
-      const remainingInBatch = currentBatch.filter(
-        (l) => (statsSnapshot[l.id]?.correct || 0) < MASTERY_GOAL_PER_LETTER
-      );
+      // Target card from active batch (only letters with fewer than 5 total drill attempts)
+      const remainingInBatch = currentBatch.filter((l) => {
+        const attempts = statsSnapshot[statKey(batchIdx, l.id)]?.history.length || 0;
+        return attempts < MAX_ATTEMPTS_PER_LETTER;
+      });
       const targetCandidates =
         remainingInBatch.length > 0 ? remainingInBatch : currentBatch;
       const picked = pickRandomFromPool(
@@ -267,6 +268,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
   const startDrillSession = () => {
     if (tickedIds.length === 0) return;
     const batches = buildLetterBatches(tickedIds);
+    const initialUlang = tickedIds.filter((id) => records[id] === 'U');
     lastTargetIdRef.current = null;
     lastReinforcementIdRef.current = null;
     setSessionBatches(batches);
@@ -274,6 +276,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     setCompletedBatchIdx(null);
     setDrillStats({});
     setDemotedUlangIds([]);
+    setSessionUlangIds(initialUlang);
     setSessionNotice(null);
     setIsAllBatchesCompleted(false);
     setTotalRoundsCompleted(0);
@@ -346,60 +349,88 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       }
 
       const letterId = currentCard.letter.id;
-      const curStat = drillStats[letterId] || { correct: 0, wrong: 0 };
-      let updatedStat: DrillLetterStat = {
-        correct: curStat.correct + (isCorrect ? 1 : 0),
-        wrong: curStat.wrong + (isCorrect ? 0 : 1),
-      };
-
+      const key = statKey(activeBatchIndex, letterId);
+      let nextStats = drillStats;
       let nextRecords: Record<string, RecordSymbol> = records;
       let nextBatches = sessionBatches;
       let notice: string | null = null;
 
-      // Rule: If a previously mastered letter is marked Tidak Menguasai during drill ->
-      // record as Ulang ('U') and include it in the next drill group
+      // Rule 1: If a previously mastered reinforcement letter is marked Tidak Menguasai ->
+      // record as Ulang ('U') and add to the next drill group
       if (currentCard.role === 'reinforcement' && !isCorrect) {
         nextRecords = { ...records, [letterId]: 'U' };
-        updatedStat = {
-          correct: 0,
-          wrong: curStat.wrong + 1,
-        };
         const nextDemoted = demotedUlangIds.includes(letterId)
           ? demotedUlangIds
           : [...demotedUlangIds, letterId];
+        const nextSessionUlang = sessionUlangIds.includes(letterId)
+          ? sessionUlangIds
+          : [...sessionUlangIds, letterId];
         setDemotedUlangIds(nextDemoted);
+        setSessionUlangIds(nextSessionUlang);
 
         nextBatches = insertUlangLetterIntoNextBatches(
           sessionBatches,
           activeBatchIndex,
           currentCard.letter,
-          nextDemoted
+          nextSessionUlang,
+          false
         );
         setSessionBatches(nextBatches);
 
         notice = `Huruf ${currentCard.letter.name} direkod sebagai Ulang (U) dan dimasukkan ke Kumpulan ${activeBatchIndex + 2}.`;
         onUpdateRecords(nextRecords, true);
-      } else if (
-        currentCard.role === 'target' &&
-        isCorrect &&
-        updatedStat.correct >= MASTERY_GOAL_PER_LETTER
-      ) {
-        nextRecords = { ...records, [letterId]: 'M' };
-        onUpdateRecords(nextRecords, true);
+      } else if (currentCard.role === 'target') {
+        const curStat = drillStats[key] || { history: [] };
+        const nextHistory: ('correct' | 'wrong')[] = [
+          ...curStat.history,
+          isCorrect ? 'correct' : 'wrong',
+        ];
+        nextStats = {
+          ...drillStats,
+          [key]: { history: nextHistory },
+        };
+        setDrillStats(nextStats);
+
+        // Rule 2: Each focus letter is tested max 5 times total.
+        // Final record is determined on the 5th test:
+        // - Menguasai on 5th test -> 'M' (even if earlier attempts had misses)
+        // - Tidak Menguasai on 5th test -> 'U' (requeued to next group if upcoming exists) for ulang letters, or 'X' otherwise
+        if (nextHistory.length >= MAX_ATTEMPTS_PER_LETTER) {
+          if (isCorrect) {
+            nextRecords = { ...records, [letterId]: 'M' };
+            onUpdateRecords(nextRecords, true);
+          } else {
+            const isUlangOrigin = sessionUlangIds.includes(letterId);
+            if (isUlangOrigin) {
+              nextRecords = { ...records, [letterId]: 'U' };
+              if (activeBatchIndex + 1 < sessionBatches.length) {
+                nextBatches = insertUlangLetterIntoNextBatches(
+                  sessionBatches,
+                  activeBatchIndex,
+                  currentCard.letter,
+                  sessionUlangIds,
+                  true
+                );
+                setSessionBatches(nextBatches);
+                notice = `Huruf ulangan ${currentCard.letter.name} tidak menguasai pada ujian ke-5; kekal Ulang (U) untuk Kumpulan ${activeBatchIndex + 2}.`;
+              } else {
+                notice = `Huruf ulangan ${currentCard.letter.name} tidak menguasai pada ujian ke-5 dan direkod sebagai Ulang (U).`;
+              }
+            } else {
+              nextRecords = { ...records, [letterId]: 'X' };
+              notice = `Huruf ${currentCard.letter.name} tidak menguasai pada ujian ke-5 dan direkod sebagai Tidak Menguasai (X).`;
+            }
+            onUpdateRecords(nextRecords, true);
+          }
+        }
       }
 
-      const nextStats: Record<string, DrillLetterStat> = {
-        ...drillStats,
-        [letterId]: updatedStat,
-      };
-      setDrillStats(nextStats);
-
-      // Check if all letters in the active batch (3 letters, or final 1-2 letters) reached 5x Menguasai
+      // Check if every letter in the active batch has completed its 5 tests
       const currentBatch = nextBatches[activeBatchIndex] || [];
       const batchCompleted =
         currentBatch.length > 0 &&
         currentBatch.every(
-          (l) => (nextStats[l.id]?.correct || 0) >= MASTERY_GOAL_PER_LETTER
+          (l) => (nextStats[statKey(activeBatchIndex, l.id)]?.history.length || 0) >= MAX_ATTEMPTS_PER_LETTER
         );
 
       if (batchCompleted) {
@@ -408,7 +439,6 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
         setSessionNotice(null);
 
         if (activeBatchIndex + 1 < nextBatches.length) {
-          // Pause on congratulatory screen and let teacher choose to continue to next group
           onUpdateRecords(nextRecords, true);
           setCompletedBatchIdx(activeBatchIndex);
           setIsCardActive(false);
@@ -419,7 +449,6 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
           lastWholeSecondRef.current = 5;
           return;
         } else {
-          // All batches finished 5x mastery for every letter!
           setIsAllBatchesCompleted(true);
           onUpdateRecords(nextRecords, false);
           return;
@@ -456,6 +485,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       drillStats,
       records,
       demotedUlangIds,
+      sessionUlangIds,
       onUpdateRecords,
       sessionBatches,
       activeBatchIndex,
@@ -499,18 +529,23 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       playStageCompleteFanfare(muted);
     }
     const updatedRecords = { ...records };
-    const allSessionIds = new Set([
-      ...tickedIds,
-      ...sessionBatches.flat().map((l) => l.id),
-      ...demotedUlangIds,
-    ]);
-    allSessionIds.forEach((id) => {
-      const st = drillStats[id];
-      if (st && st.correct >= MASTERY_GOAL_PER_LETTER) {
-        updatedRecords[id] = 'M';
-      } else if (demotedUlangIds.includes(id)) {
-        updatedRecords[id] = 'U';
-      } else if (st && (st.correct >= 1 || st.wrong > 0)) {
+    sessionBatches.forEach((batch, bIdx) => {
+      batch.forEach((letter) => {
+        const st = drillStats[statKey(bIdx, letter.id)];
+        if (st && st.history.length >= MAX_ATTEMPTS_PER_LETTER) {
+          const lastOutcome = st.history[st.history.length - 1];
+          if (lastOutcome === 'correct') {
+            updatedRecords[letter.id] = 'M';
+          } else {
+            updatedRecords[letter.id] = sessionUlangIds.includes(letter.id) ? 'U' : 'X';
+          }
+        } else if (demotedUlangIds.includes(letter.id)) {
+          updatedRecords[letter.id] = 'U';
+        }
+      });
+    });
+    demotedUlangIds.forEach((id) => {
+      if (!updatedRecords[id] || updatedRecords[id] === '/') {
         updatedRecords[id] = 'U';
       }
     });
@@ -612,7 +647,9 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
             isAllBatchesCompleted ||
             bIdx < activeBatchIndex ||
             batch.every(
-              (l) => (drillStats[l.id]?.correct || 0) >= MASTERY_GOAL_PER_LETTER
+              (l) =>
+                (drillStats[statKey(bIdx, l.id)]?.history.length || 0) >=
+                MAX_ATTEMPTS_PER_LETTER
             );
 
           return (
@@ -639,29 +676,38 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
               </div>
 
               {batch.map((letter) => {
-                const st = drillStats[letter.id] || { correct: 0, wrong: 0 };
+                const st = drillStats[statKey(bIdx, letter.id)] || { history: [] };
                 const lEntry = letter[baris];
-                const isMasteredNow = st.correct >= MASTERY_GOAL_PER_LETTER;
+                const attempts = st.history.length;
+                const wrongCount = st.history.filter((h) => h === 'wrong').length;
+                const lastOutcome = st.history[attempts - 1] || null;
+                const isFinished = attempts >= MAX_ATTEMPTS_PER_LETTER;
+                const isMasteredNow = isFinished && lastOutcome === 'correct';
+                const isFailedNow = isFinished && lastOutcome === 'wrong';
                 const isUlangLetter =
                   !isMasteredNow &&
-                  (demotedUlangIds.includes(letter.id) || records[letter.id] === 'U');
+                  (sessionUlangIds.includes(letter.id) || records[letter.id] === 'U');
                 const isCurrent =
                   !isAllBatchesCompleted &&
                   completedBatchIdx === null &&
+                  bIdx === activeBatchIndex &&
                   currentCard.letter.id === letter.id;
-                const cappedCount = Math.min(st.correct, MASTERY_GOAL_PER_LETTER);
 
                 return (
                   <div
-                    key={letter.id}
+                    key={`${bIdx}-${letter.id}`}
                     className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
                       isCurrent
                         ? 'border-amber-400 bg-amber-50/70'
                         : isMasteredNow
                           ? 'border-emerald-200 bg-emerald-50/50'
-                          : isActiveBatch
-                            ? 'border-slate-200 bg-white'
-                            : 'border-slate-100 bg-slate-50/60 opacity-85'
+                          : isFailedNow
+                            ? isUlangLetter
+                              ? 'border-amber-200 bg-amber-50/40'
+                              : 'border-red-200 bg-red-50/40'
+                            : isActiveBatch
+                              ? 'border-slate-200 bg-white'
+                              : 'border-slate-100 bg-slate-50/60 opacity-85'
                     }`}
                   >
                     <div className="flex items-center gap-3">
@@ -683,26 +729,57 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                           )}
                         </div>
                         <div className="mt-1 flex items-center gap-1">
-                          {Array.from({ length: MASTERY_GOAL_PER_LETTER }).map((_, dotIdx) => (
-                            <span
-                              key={dotIdx}
-                              className={`h-1.5 w-4 rounded-full ${
-                                dotIdx < cappedCount
-                                  ? 'bg-emerald-600'
-                                  : 'bg-slate-200'
-                              }`}
-                            />
-                          ))}
+                          {Array.from({ length: MAX_ATTEMPTS_PER_LETTER }).map((_, dotIdx) => {
+                            const result = st.history[dotIdx];
+                            return (
+                              <span
+                                key={dotIdx}
+                                className={`h-1.5 w-4 rounded-full ${
+                                  result === 'correct'
+                                    ? 'bg-emerald-600'
+                                    : result === 'wrong'
+                                      ? 'bg-red-500'
+                                      : 'bg-slate-200'
+                                }`}
+                              />
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 text-xs font-semibold tabular-nums">
-                      <span className={isMasteredNow ? 'text-emerald-700' : 'text-slate-700'}>
-                        {cappedCount}/{MASTERY_GOAL_PER_LETTER}
+                      <span
+                        className={
+                          isMasteredNow
+                            ? 'text-emerald-700'
+                            : isFailedNow
+                              ? isUlangLetter
+                                ? 'text-amber-800'
+                                : 'text-red-700'
+                              : 'text-slate-700'
+                        }
+                      >
+                        {attempts}/{MAX_ATTEMPTS_PER_LETTER}
                       </span>
-                      {st.wrong > 0 && (
-                        <span className="text-red-700">({st.wrong} ✗)</span>
+                      {isMasteredNow ? (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                          M
+                        </span>
+                      ) : isFailedNow ? (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                            isUlangLetter
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {isUlangLetter ? 'U' : 'X'}
+                        </span>
+                      ) : (
+                        wrongCount > 0 && (
+                          <span className="text-red-700">({wrongCount} ✗)</span>
+                        )
                       )}
                     </div>
                   </div>
@@ -743,21 +820,26 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       const completedLetters = sessionBatches[completedBatchIdx] || [];
       const nextLetters = sessionBatches[completedBatchIdx + 1] || [];
       const nextHasUlang = nextLetters.some(
-        (l) => demotedUlangIds.includes(l.id) || records[l.id] === 'U'
+        (l) => sessionUlangIds.includes(l.id) || records[l.id] === 'U'
       );
       const nextPendingIds = new Set(
         sessionBatches.slice(completedBatchIdx + 1).flat().map((l) => l.id)
       );
-      const nextCompletedIds = new Set(
-        sessionBatches.slice(0, completedBatchIdx + 1).flat().map((l) => l.id)
-      );
       const nextMasteredCount = HIJAIYYAH_LETTERS.filter(
         (l) =>
           !nextPendingIds.has(l.id) &&
-          (records[l.id] === '/' ||
-            records[l.id] === 'M' ||
-            (nextCompletedIds.has(l.id) && records[l.id] !== 'U'))
+          (records[l.id] === '/' || records[l.id] === 'M')
       ).length;
+
+      const completedOutcomes = completedLetters.map((letter) => {
+        const st = drillStats[statKey(completedBatchIdx, letter.id)] || { history: [] };
+        const lastOutcome = st.history[st.history.length - 1];
+        const mastered = lastOutcome === 'correct';
+        const isUlang = !mastered && sessionUlangIds.includes(letter.id);
+        return { letter, mastered, isUlang, st };
+      });
+      const allGroupMastered = completedOutcomes.every((item) => item.mastered);
+      const failedCount = completedOutcomes.filter((item) => !item.mastered).length;
 
       return (
         <div className="fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-y-auto bg-[#F8FAFC] text-[#0F172A]">
@@ -772,28 +854,66 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                 <CheckCircle2 className="h-9 w-9" />
               </div>
               <h2 className="mt-4 text-xl sm:text-2xl font-bold text-slate-900">
-                Tahniah! Murid Berjaya Menguasai Huruf-Huruf Kumpulan {completedNum}
+                {allGroupMastered
+                  ? `Tahniah! Murid Berjaya Menguasai Huruf-Huruf Kumpulan ${completedNum}`
+                  : `Kumpulan ${completedNum} Selesai (${MAX_ATTEMPTS_PER_LETTER} Ujian Setiap Huruf)`}
               </h2>
               <p className="mt-2 text-sm text-slate-600">
-                Kesemua {completedLetters.length} huruf dalam Kumpulan {completedNum} telah disebut dengan tepat sebanyak{' '}
-                <strong>{MASTERY_GOAL_PER_LETTER}× dikuasai</strong> setiap satu dan direkodkan sebagai{' '}
-                <strong>Menguasai Lancar (M)</strong>.
+                {allGroupMastered ? (
+                  <>
+                    Kesemua {completedLetters.length} huruf dalam Kumpulan {completedNum} telah diuji sebanyak{' '}
+                    <strong>{MAX_ATTEMPTS_PER_LETTER} kali</strong> dan menguasai pada ujian ke-{MAX_ATTEMPTS_PER_LETTER}, direkodkan sebagai{' '}
+                    <strong>Menguasai Lancar (M)</strong>.
+                  </>
+                ) : (
+                  <>
+                    Kesemua {completedLetters.length} huruf dalam Kumpulan {completedNum} telah diuji sebanyak{' '}
+                    <strong>{MAX_ATTEMPTS_PER_LETTER} kali</strong>.{' '}
+                    {failedCount} huruf yang belum menguasai pada ujian ke-{MAX_ATTEMPTS_PER_LETTER} direkodkan mengikut status (<strong>X</strong> atau <strong>U</strong>).
+                  </>
+                )}
               </p>
 
-              {/* Mastered letters in completed group */}
+              {/* Completed letters in group with 5th attempt outcome */}
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5" dir="rtl">
-                {completedLetters.map((letter) => (
+                {completedOutcomes.map(({ letter, mastered, isUlang }) => (
                   <div
                     key={letter.id}
-                    className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2"
+                    className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 ${
+                      mastered
+                        ? 'border-emerald-200 bg-emerald-50/80'
+                        : isUlang
+                          ? 'border-amber-300 bg-amber-50'
+                          : 'border-red-200 bg-red-50/80'
+                    }`}
                   >
-                    <span className="font-arabic text-3xl font-bold text-emerald-900">
+                    <span
+                      className={`font-arabic text-3xl font-bold ${
+                        mastered
+                          ? 'text-emerald-900'
+                          : isUlang
+                            ? 'text-amber-900'
+                            : 'text-red-900'
+                      }`}
+                    >
                       {letter[baris].glyph}
                     </span>
                     <div className="text-left" dir="ltr">
-                      <p className="text-xs font-bold text-emerald-950">{letter.name}</p>
-                      <p className="text-[11px] font-semibold text-emerald-700">
-                        {MASTERY_GOAL_PER_LETTER}/{MASTERY_GOAL_PER_LETTER} ✓
+                      <p className="text-xs font-bold text-slate-900">{letter.name}</p>
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          mastered
+                            ? 'text-emerald-700'
+                            : isUlang
+                              ? 'text-amber-800'
+                              : 'text-red-700'
+                        }`}
+                      >
+                        {mastered
+                          ? 'Menguasai (M)'
+                          : isUlang
+                            ? 'Ulang (U)'
+                            : 'Tidak Menguasai (X)'}
                       </p>
                     </div>
                   </div>
@@ -816,7 +936,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                   <div className="mt-3 flex flex-wrap gap-2" dir="rtl">
                     {nextLetters.map((letter) => {
                       const isUlang =
-                        demotedUlangIds.includes(letter.id) || records[letter.id] === 'U';
+                        sessionUlangIds.includes(letter.id) || records[letter.id] === 'U';
                       return (
                         <div
                           key={letter.id}
@@ -883,7 +1003,20 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     }
 
     if (isAllBatchesCompleted) {
-      const totalDrilledLetters = sessionBatches.flat().length;
+      const uniqueDrilledIds = new Set(sessionBatches.flat().map((l) => l.id));
+      let masteredFinal = 0;
+      let notMasteredFinal = 0;
+      let ulangFinal = 0;
+
+      uniqueDrilledIds.forEach((id) => {
+        const sym = records[id];
+        if (sym === 'M' || sym === '/') masteredFinal += 1;
+        else if (sym === 'U') ulangFinal += 1;
+        else notMasteredFinal += 1;
+      });
+
+      const allMasteredFinal = notMasteredFinal === 0 && ulangFinal === 0;
+
       return (
         <div className="fixed inset-0 z-50 flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F8FAFC] text-[#0F172A]">
           <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center p-6 text-center">
@@ -892,12 +1025,25 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                 <CheckCircle2 className="h-9 w-9" />
               </div>
               <h2 className="mt-4 text-2xl font-bold text-slate-900">
-                Tahniah! Semua Kumpulan Latih Tubi Selesai
+                {allMasteredFinal
+                  ? 'Tahniah! Semua Kumpulan Latih Tubi Selesai'
+                  : 'Semua Kumpulan Latih Tubi Selesai'}
               </h2>
               <p className="mt-2 text-sm text-slate-600">
-                Kesemua {totalDrilledLetters} huruf fokus (termasuk sebarang huruf ulang) telah mencapai{' '}
-                <strong>{MASTERY_GOAL_PER_LETTER}× dikuasai</strong> setiap satu dan direkodkan sebagai{' '}
-                <strong>Menguasai Lancar (M)</strong>.
+                {allMasteredFinal ? (
+                  <>
+                    Kesemua {uniqueDrilledIds.size} huruf fokus telah menamatkan{' '}
+                    <strong>{MAX_ATTEMPTS_PER_LETTER}× ujian</strong> setiap satu dan direkodkan sebagai{' '}
+                    <strong>Menguasai Lancar (M)</strong>.
+                  </>
+                ) : (
+                  <>
+                    Kesemua {uniqueDrilledIds.size} huruf fokus telah diuji sebanyak{' '}
+                    <strong>{MAX_ATTEMPTS_PER_LETTER} kali</strong>: {masteredFinal} Menguasai (M)
+                    {notMasteredFinal > 0 ? `, ${notMasteredFinal} Tidak Menguasai (X)` : ''}
+                    {ulangFinal > 0 ? `, ${ulangFinal} Ulang (U)` : ''}.
+                  </>
+                )}
               </p>
 
               <div className="mt-5 max-h-56 overflow-y-auto text-left rounded-xl border border-slate-100 bg-slate-50/70 p-3">
@@ -1186,10 +1332,10 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
           <div className="hidden lg:flex lg:col-span-5 flex-col min-h-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="shrink-0 border-b border-slate-100 pb-2.5 mb-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Kemajuan Kumpulan Latih Tubi (Sasaran 5×)
+                Kemajuan Kumpulan Latih Tubi (Maksimum 5× Ujian)
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                2 bunyi dikuasai → 1 bunyi fokus. Kumpulan seterusnya dibuka selepas semua huruf kumpulan semasa dikuasai 5×.
+                2 bunyi dikuasai → 1 bunyi fokus. Setiap huruf hanya diuji 5 kali; keputusan ujian ke-5 menentukan rekod (M / X / U).
               </p>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto pr-1">
@@ -1391,7 +1537,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                   2
                 </span>
                 <p>
-                  <strong className="text-slate-900">3 Huruf Awal Dahulu (Sasaran 5×):</strong> Latih tubi bermula dengan Kumpulan 1 (3 huruf fokus). Kumpulan seterusnya — termasuk jika hanya tinggal 1 atau 2 huruf — tetap disulam selang-seli dengan 2 bunyi huruf yang telah dikuasai sebelum 1 bunyi fokus.
+                  <strong className="text-slate-900">3 Huruf Awal Dahulu (Ujian 5× Sahaja):</strong> Latih tubi bermula dengan Kumpulan 1 (3 huruf fokus). Setiap bunyi huruf diuji <strong>5 kali sahaja</strong> tanpa perlu diulang semula walaupun terdapat kesilapan pada ujian awal.
                 </p>
               </div>
               <div className="flex items-start gap-3">
@@ -1399,7 +1545,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                   3
                 </span>
                 <p>
-                  <strong className="text-slate-900">Rekod Ulang (U) Masuk Kumpulan Seterusnya:</strong> Jika huruf yang sudah dikuasai ditanda <strong>Tidak Menguasai</strong> semasa latih tubi, sistem merekodkannya sebagai <strong>Ulang (U)</strong> dan memasukkannya bersekali ke dalam kumpulan yang akan dilatih tubi seterusnya.
+                  <strong className="text-slate-900">Keputusan Ujian Ke-5 &amp; Huruf Ulang (U):</strong> Jika pada kali ke-5 murid masih tidak menguasai, ia direkod sebagai <strong>Tidak Menguasai (X)</strong>; jika ia huruf ulangan (atau huruf dikuasai yang tersalah semasa latih tubi), ia direkod sebagai <strong>Ulang (U)</strong> untuk kumpulan seterusnya.
                 </p>
               </div>
             </div>

@@ -24,12 +24,15 @@ import {
   RecordSymbol,
 } from '../data/alHejaData';
 import { KeywordIllustration } from './KeywordIllustration';
+import { EchoRemediationView } from './EchoRemediationView';
 import {
   playBetulChime,
   playSalahTone,
   playStageCompleteFanfare,
   playTickSound,
+  preloadRemediationPrompt,
   speakLetterSound,
+  stopAllAudio,
 } from '../utils/audioEngine';
 
 interface AssessmentModeProps {
@@ -60,6 +63,8 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
   );
   // Drawer to view 28-letter progress grid on mobile/fit-screen
   const [showProgressModal, setShowProgressModal] = useState<boolean>(false);
+  const [enableEchoOnFail, setEnableEchoOnFail] = useState<boolean>(false);
+  const [remediationActive, setRemediationActive] = useState<boolean>(false);
 
   const expiredNotifiedRef = useRef<boolean>(false);
   const lastWholeSecondRef = useRef<number>(5);
@@ -69,8 +74,13 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
   const barisMeta = BARIS_INFO[baris];
   const isExpired = remainingMs <= 0;
 
+  useEffect(() => {
+    preloadRemediationPrompt();
+  }, []);
+
   // Reset state cleanly if baris changes
   useEffect(() => {
+    stopAllAudio();
     setCurrentIndex(0);
     setResults({});
     setRemainingMs(DURATION_MS);
@@ -79,13 +89,14 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
     setIsCardActive(false);
     setRevealCurrentHint(false);
     setShowProgressModal(false);
+    setRemediationActive(false);
     expiredNotifiedRef.current = false;
     lastWholeSecondRef.current = 5;
   }, [baris]);
 
   // 5-second countdown engine (only runs once teacher clicks Mula!)
   useEffect(() => {
-    if (!hasStarted || !isCardActive || isPaused || isExpired) return;
+    if (!hasStarted || !isCardActive || isPaused || isExpired || remediationActive) return;
 
     let lastTime = performance.now();
     const interval = window.setInterval(() => {
@@ -110,7 +121,7 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
     }, 50);
 
     return () => window.clearInterval(interval);
-  }, [hasStarted, isCardActive, isPaused, isExpired, muted]);
+  }, [hasStarted, isCardActive, isPaused, isExpired, remediationActive, muted]);
 
   const advanceWithResult = useCallback(
     (symbol: '/' | 'X') => {
@@ -149,6 +160,7 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
   }, []);
 
   const handleRestartAssessment = () => {
+    stopAllAudio();
     setCurrentIndex(0);
     setResults({});
     setRemainingMs(DURATION_MS);
@@ -157,9 +169,24 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
     setIsCardActive(false);
     setRevealCurrentHint(false);
     setShowProgressModal(false);
+    setRemediationActive(false);
     expiredNotifiedRef.current = false;
     lastWholeSecondRef.current = 5;
   };
+
+  const handleFailLetter = useCallback(
+    (playTone: boolean) => {
+      if (playTone) {
+        playSalahTone(muted);
+      }
+      if (enableEchoOnFail) {
+        setRemediationActive(true);
+      } else {
+        advanceWithResult('X');
+      }
+    },
+    [muted, enableEchoOnFail, advanceWithResult]
+  );
 
   // Keyboard shortcuts for teacher speed
   useEffect(() => {
@@ -168,6 +195,12 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
+      if (e.key === 'Escape') {
+        setShowProgressModal(false);
+        return;
+      }
+      if (remediationActive) return;
+
       if (e.code === 'Space' || e.code === 'Enter') {
         e.preventDefault();
         if (!isCardActive) {
@@ -177,21 +210,32 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
         if (!isExpired) {
           advanceWithResult('/');
         } else {
-          advanceWithResult('X');
+          handleFailLetter(false);
         }
+      } else if (e.key.toLowerCase() === 'x' && isCardActive) {
+        e.preventDefault();
+        handleFailLetter(!isExpired);
       } else if (e.key.toLowerCase() === 'a' && isCardActive) {
         e.preventDefault();
         speakLetterSound(currentLetter, baris, { muted });
       } else if (e.key.toLowerCase() === 'h' && isCardActive) {
         e.preventDefault();
         setRevealCurrentHint((v) => !v);
-      } else if (e.key === 'Escape') {
-        setShowProgressModal(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasStarted, isCardActive, isExpired, advanceWithResult, currentLetter, baris, muted]);
+  }, [
+    hasStarted,
+    isCardActive,
+    isExpired,
+    remediationActive,
+    advanceWithResult,
+    handleFailLetter,
+    currentLetter,
+    baris,
+    muted,
+  ]);
 
   const progressFraction = remainingMs / DURATION_MS;
   const secondsDisplay = (remainingMs / 1000).toFixed(1);
@@ -216,21 +260,31 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
     }
 
     return !isExpired ? (
-      <button
-        type="button"
-        onClick={() => advanceWithResult('/')}
-        className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-3 rounded-2xl bg-emerald-600 px-5 text-lg sm:text-xl font-bold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all"
-      >
-        <Check className="h-6 w-6 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
-        <span>Menguasai ({secondsDisplay}s)</span>
-      </button>
+      <div className="grid grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={() => advanceWithResult('/')}
+          className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-3 sm:px-5 text-base sm:text-xl font-bold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all"
+        >
+          <Check className="h-5 w-5 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
+          <span>Menguasai ({secondsDisplay}s)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleFailLetter(true)}
+          className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-2 rounded-2xl bg-red-600 px-3 sm:px-5 text-base sm:text-xl font-bold text-white shadow-sm hover:bg-red-700 active:scale-[0.99] transition-all"
+        >
+          <X className="h-5 w-5 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
+          <span>Tidak Menguasai (X)</span>
+        </button>
+      </div>
     ) : (
       <motion.button
         type="button"
         initial={{ scale: 0.98, opacity: 0.85 }}
         animate={{ scale: 1, opacity: 1 }}
         transition={{ duration: 0.14 }}
-        onClick={() => advanceWithResult('X')}
+        onClick={() => handleFailLetter(false)}
         className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-3 rounded-2xl bg-red-600 px-5 text-lg sm:text-xl font-bold text-white shadow-sm hover:bg-red-700 active:scale-[0.99] transition-all"
       >
         <X className="h-6 w-6 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
@@ -283,7 +337,12 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
           <div className="mx-auto flex max-w-6xl items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
               <span className="font-bold text-slate-900 truncate">
-                {barisMeta.label} {isCardActive ? `· ${currentLetter.name}` : '· Sedia'}
+                {barisMeta.label}{' '}
+                {remediationActive
+                  ? `· Ulangan 5× (${currentLetter.name})`
+                  : isCardActive
+                    ? `· ${currentLetter.name}`
+                    : '· Sedia'}
               </span>
               <span className="text-slate-300" aria-hidden="true">
                 ·
@@ -310,6 +369,25 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setEnableEchoOnFail((v) => !v)}
+                title="Benarkan atau tidak sistem mengulang bunyi huruf 5 kali apabila Tidak Menguasai ditekan"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  enableEchoOnFail
+                    ? 'border-teal-600 bg-teal-50 text-teal-800'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">
+                  {enableEchoOnFail ? 'Ulang 5×: Aktif' : 'Ulang 5×: Tidak'}
+                </span>
+                <span className="sm:hidden">
+                  {enableEchoOnFail ? '5× Ya' : '5× Tidak'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setPhoneInvertCardMode((v) => !v)}
@@ -346,6 +424,8 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  stopAllAudio();
+                  setRemediationActive(false);
                   setHasStarted(false);
                   setIsCardActive(false);
                 }}
@@ -362,8 +442,21 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
         <div className="flex-1 min-h-0 mx-auto w-full max-w-6xl px-3 sm:px-6 py-3 sm:py-4 flex flex-col lg:grid lg:grid-cols-12 lg:gap-6">
           {/* Flashcard Column */}
           <div className="flex-1 min-h-0 flex flex-col lg:col-span-7">
-            {/* Giant Fit-Screen Flashcard (flips 180deg when phoneInvertCardMode is active) */}
-            <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-sm">
+            {remediationActive ? (
+              <EchoRemediationView
+                letter={currentLetter}
+                baris={baris}
+                muted={muted}
+                phoneInvertCardMode={phoneInvertCardMode}
+                onComplete={() => {
+                  setRemediationActive(false);
+                  advanceWithResult('X');
+                }}
+              />
+            ) : (
+              <>
+                {/* Giant Fit-Screen Flashcard (flips 180deg when phoneInvertCardMode is active) */}
+                <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-sm">
               {!isCardActive ? (
                 <div
                   className={`flex-1 min-h-0 flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/80 px-6 py-6 text-center ${
@@ -524,6 +617,8 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
               </div>
               {renderGradingButton()}
             </div>
+              </>
+            )}
           </div>
 
           {/* Desktop Right Side: Live Progress Tracker */}
@@ -594,6 +689,21 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
+            onClick={() => setEnableEchoOnFail((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              enableEchoOnFail
+                ? 'border-teal-600 bg-teal-50 text-teal-800'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            {enableEchoOnFail
+              ? 'Ulangan 5× Jika Salah: Aktif'
+              : 'Ulangan 5× Jika Salah: Tidak Aktif'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setPhoneInvertCardMode((v) => !v)}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               phoneInvertCardMode
@@ -648,16 +758,16 @@ export const AssessmentMode: React.FC<AssessmentModeProps> = ({
                   Dalam Tempoh 5 Saat
                 </div>
                 <p className="mt-1 text-xs text-emerald-900/80">
-                  Tekan butang <strong>Menguasai (✓)</strong> jika murid menyebut dengan tepat.
+                  Tekan <strong>Menguasai (✓)</strong> jika tepat, atau terus tekan <strong>Tidak Menguasai (✗)</strong> jika murid tersalah baca sebelum masa tamat.
                 </p>
               </div>
               <div className="rounded-xl border border-red-200 bg-red-50/60 p-4">
                 <div className="flex items-center gap-2 text-sm font-bold text-red-800">
                   <X className="h-4 w-4" />
-                  Selepas 5 Saat Tamat
+                  Selepas Tamat / Tidak Menguasai
                 </div>
                 <p className="mt-1 text-xs text-red-900/80">
-                  Butang Menguasai diganti tanda <strong>Tidak Menguasai (✗)</strong> untuk guru menanda.
+                  Selepas 5 saat tamat, hanya butang <strong>Tidak Menguasai (✗)</strong> kekal. Secara asal sistem terus merekod <strong>X</strong> ke huruf seterusnya; guru boleh aktifkan <strong>Ulangan 5× Jika Salah</strong> di atas jika mahu ulangan 5 kali.
                 </p>
               </div>
             </div>

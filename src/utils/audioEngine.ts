@@ -41,6 +41,10 @@ export function getKeywordAudioUrl(keyword: string): string {
   return `${AUDIO_BASE_URL}assets/audio/keywords/${encodeURIComponent(toKeywordSlug(keyword))}.mp3`;
 }
 
+export function getPromptAudioUrl(promptId: string): string {
+  return `${AUDIO_BASE_URL}assets/audio/prompts/${encodeURIComponent(promptId)}.mp3`;
+}
+
 function stopActiveSpeech(): void {
   if (currentAudioElement) {
     currentAudioElement.onended = null;
@@ -52,6 +56,11 @@ function stopActiveSpeech(): void {
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.cancel();
   }
+}
+
+export function stopAllAudio(): void {
+  playbackRequestId++;
+  stopActiveSpeech();
 }
 
 async function preloadAudioUrl(url: string): Promise<string | null> {
@@ -85,6 +94,11 @@ async function preloadAudioUrl(url: string): Promise<string | null> {
 export function preloadLetterSound(letterId: string, baris: BarisType): void {
   if (typeof window === 'undefined') return;
   void preloadAudioUrl(getLetterAudioUrl(letterId, baris));
+}
+
+export function preloadRemediationPrompt(): void {
+  if (typeof window === 'undefined') return;
+  void preloadAudioUrl(getPromptAudioUrl('ikuti_lima_kali'));
 }
 
 // Formant frequencies (Hz) for vowels /a/, /i/, /u/ (offline fallback only)
@@ -181,25 +195,50 @@ function pickVoice(
   return null;
 }
 
-function speakMalayKeywordFallback(keyword: string): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+function speakMalayKeywordFallback(
+  keyword: string,
+  onComplete?: () => void
+): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    onComplete?.();
+    return;
+  }
   const synth = window.speechSynthesis;
   const voices = synth.getVoices();
   const msVoice = pickVoice(voices, ['ms-MY', 'id-ID', 'en-GB', 'en-US']);
-  if (!msVoice) return;
+  if (!msVoice) {
+    onComplete?.();
+    return;
+  }
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    onComplete?.();
+  };
   const u = new SpeechSynthesisUtterance(keyword.toLowerCase().replace(/'/g, ''));
   u.voice = msVoice;
   u.lang = msVoice.lang;
   u.rate = 0.92;
+  u.onend = finish;
+  u.onerror = finish;
   synth.speak(u);
+  window.setTimeout(finish, 2200);
 }
 
 function speakBrowserArabicFallback(
   letter: HijaiyyahLetter,
   baris: BarisType,
-  includeKeyword: boolean
+  includeKeyword: boolean,
+  onComplete?: () => void
 ): void {
   const entry: LetterBarisEntry = letter[baris];
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    onComplete?.();
+  };
 
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     const synth = window.speechSynthesis;
@@ -213,29 +252,49 @@ function speakBrowserArabicFallback(
       u1.voice = arVoice;
       u1.lang = arVoice.lang;
       u1.rate = 0.88;
-      if (includeKeyword) {
-        u1.onend = () => speakMalayKeywordFallback(entry.keyword);
-      }
+      u1.onend = () => {
+        if (includeKeyword) {
+          speakMalayKeywordFallback(entry.keyword, finish);
+        } else {
+          finish();
+        }
+      };
+      u1.onerror = finish;
       synth.speak(u1);
+      window.setTimeout(finish, 2400);
       return;
     }
   }
 
   synthesizeFormantSyllable(letter.id, baris);
   if (includeKeyword) {
-    window.setTimeout(() => speakMalayKeywordFallback(entry.keyword), 420);
+    window.setTimeout(() => speakMalayKeywordFallback(entry.keyword, finish), 420);
+  } else {
+    window.setTimeout(finish, 460);
   }
 }
 
 export function speakLetterSound(
   letter: HijaiyyahLetter,
   baris: BarisType,
-  options: { includeKeyword?: boolean; muted?: boolean } = {}
+  options: { includeKeyword?: boolean; muted?: boolean; onEnded?: () => void } = {}
 ): void {
-  if (options.muted || typeof window === 'undefined') return;
+  if (typeof window === 'undefined') return;
 
   const requestId = ++playbackRequestId;
   stopActiveSpeech();
+
+  let endedCalled = false;
+  const notifyEnded = () => {
+    if (endedCalled || requestId !== playbackRequestId) return;
+    endedCalled = true;
+    options.onEnded?.();
+  };
+
+  if (options.muted) {
+    window.setTimeout(notifyEnded, 650);
+    return;
+  }
 
   const entry: LetterBarisEntry = letter[baris];
   const includeKeyword = Boolean(options.includeKeyword);
@@ -247,6 +306,9 @@ export function speakLetterSound(
     void preloadAudioUrl(rawKwUrl);
   }
 
+  // Safety guard if browser stalls audio playback or drops onended
+  window.setTimeout(notifyEnded, includeKeyword ? 6000 : 3500);
+
   // Play synchronously inside user click gesture so mobile & desktop browsers never block audio
   const audio = new Audio(cachedLetterSrc);
   currentAudioElement = audio;
@@ -255,7 +317,11 @@ export function speakLetterSound(
     if (currentAudioElement === audio) {
       currentAudioElement = null;
     }
-    if (!includeKeyword || requestId !== playbackRequestId) return;
+    if (requestId !== playbackRequestId) return;
+    if (!includeKeyword) {
+      notifyEnded();
+      return;
+    }
 
     const kwSrc = audioBlobUrlCache.get(rawKwUrl) || rawKwUrl;
     const kwAudio = new Audio(kwSrc);
@@ -264,18 +330,19 @@ export function speakLetterSound(
       if (currentAudioElement === kwAudio) {
         currentAudioElement = null;
       }
+      notifyEnded();
     };
     kwAudio.onerror = () => {
       if (currentAudioElement === kwAudio) {
         currentAudioElement = null;
       }
       if (requestId === playbackRequestId) {
-        speakMalayKeywordFallback(entry.keyword);
+        speakMalayKeywordFallback(entry.keyword, notifyEnded);
       }
     };
     kwAudio.play().catch(() => {
       if (requestId === playbackRequestId) {
-        speakMalayKeywordFallback(entry.keyword);
+        speakMalayKeywordFallback(entry.keyword, notifyEnded);
       }
     });
   };
@@ -294,23 +361,118 @@ export function speakLetterSound(
         if (blob && blob.size > 100) {
           const fallbackAudio = new Audio(URL.createObjectURL(blob));
           currentAudioElement = fallbackAudio;
+          fallbackAudio.onended = () => {
+            if (currentAudioElement === fallbackAudio) {
+              currentAudioElement = null;
+            }
+            notifyEnded();
+          };
+          fallbackAudio.onerror = () => {
+            if (currentAudioElement === fallbackAudio) {
+              currentAudioElement = null;
+            }
+            speakBrowserArabicFallback(letter, baris, includeKeyword, notifyEnded);
+          };
           fallbackAudio.play().catch(() => {
-            speakBrowserArabicFallback(letter, baris, includeKeyword);
+            speakBrowserArabicFallback(letter, baris, includeKeyword, notifyEnded);
           });
           return;
         }
-        speakBrowserArabicFallback(letter, baris, includeKeyword);
+        speakBrowserArabicFallback(letter, baris, includeKeyword, notifyEnded);
       })
       .catch(() => {
         if (requestId === playbackRequestId) {
-          speakBrowserArabicFallback(letter, baris, includeKeyword);
+          speakBrowserArabicFallback(letter, baris, includeKeyword, notifyEnded);
         }
       });
   };
 
   audio.play().catch(() => {
     if (requestId === playbackRequestId) {
-      speakBrowserArabicFallback(letter, baris, includeKeyword);
+      speakBrowserArabicFallback(letter, baris, includeKeyword, notifyEnded);
+    }
+  });
+}
+
+function speakMalaySentenceFallback(
+  sentence: string,
+  onComplete: () => void
+): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    globalThis.setTimeout(onComplete, 800);
+    return;
+  }
+  const synth = window.speechSynthesis;
+  const voices = synth.getVoices();
+  const msVoice = pickVoice(voices, ['ms-MY', 'ms', 'id-ID']);
+  if (!msVoice) {
+    globalThis.setTimeout(onComplete, 800);
+    return;
+  }
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    onComplete();
+  };
+  const u = new SpeechSynthesisUtterance(sentence);
+  u.voice = msVoice;
+  u.lang = msVoice.lang;
+  u.rate = 0.95;
+  u.onend = finish;
+  u.onerror = finish;
+  synth.speak(u);
+  globalThis.setTimeout(finish, 6500);
+}
+
+export function speakMalayInstructionPrompt(
+  options: { muted?: boolean; onEnded?: () => void } = {}
+): void {
+  if (typeof window === 'undefined') return;
+
+  const requestId = ++playbackRequestId;
+  stopActiveSpeech();
+
+  let endedCalled = false;
+  const notifyEnded = () => {
+    if (endedCalled || requestId !== playbackRequestId) return;
+    endedCalled = true;
+    options.onEnded?.();
+  };
+
+  if (options.muted) {
+    window.setTimeout(notifyEnded, 750);
+    return;
+  }
+
+  const sentence = 'Sila ikuti sebutan bunyi yang betul ini sebanyak lima kali.';
+  const rawUrl = getPromptAudioUrl('ikuti_lima_kali');
+  const src = audioBlobUrlCache.get(rawUrl) || rawUrl;
+
+  window.setTimeout(notifyEnded, 7500);
+
+  const audio = new Audio(src);
+  currentAudioElement = audio;
+
+  audio.onended = () => {
+    if (currentAudioElement === audio) {
+      currentAudioElement = null;
+    }
+    notifyEnded();
+  };
+
+  audio.onerror = () => {
+    if (currentAudioElement === audio) {
+      currentAudioElement = null;
+    }
+    if (requestId === playbackRequestId) {
+      speakMalaySentenceFallback(sentence, notifyEnded);
+    }
+  };
+
+  audio.play().catch(() => {
+    if (requestId === playbackRequestId) {
+      speakMalaySentenceFallback(sentence, notifyEnded);
     }
   });
 }

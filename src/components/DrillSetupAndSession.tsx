@@ -29,12 +29,15 @@ import {
   RecordSymbol,
 } from '../data/alHejaData';
 import { KeywordIllustration } from './KeywordIllustration';
+import { EchoRemediationView } from './EchoRemediationView';
 import {
   playBetulChime,
   playSalahTone,
   playTickSound,
   playStageCompleteFanfare,
+  preloadRemediationPrompt,
   speakLetterSound,
+  stopAllAudio,
 } from '../utils/audioEngine';
 
 interface DrillSetupAndSessionProps {
@@ -61,6 +64,48 @@ interface DrillLetterStat {
 const DURATION_MS = 5000;
 const MAX_ATTEMPTS_PER_LETTER = 5;
 const BATCH_SIZE = 3;
+const EARLIEST_FALLBACK_IDS = ['alif', 'ba', 'ta'] as const;
+
+interface InterleavingPoolResult {
+  pool: HijaiyyahLetter[];
+  genuineMastered: HijaiyyahLetter[];
+  usesFallbackAlifBaTa: boolean;
+}
+
+function getInterleavingPool(
+  batches: HijaiyyahLetter[][],
+  batchIdx: number,
+  recordsSnapshot: Record<string, RecordSymbol>
+): InterleavingPoolResult {
+  const pendingBatchIds = new Set(
+    batches.slice(batchIdx).flat().map((l) => l.id)
+  );
+
+  const genuineMastered = HIJAIYYAH_LETTERS.filter(
+    (l) =>
+      !pendingBatchIds.has(l.id) &&
+      (recordsSnapshot[l.id] === '/' || recordsSnapshot[l.id] === 'M')
+  );
+
+  if (genuineMastered.length >= 3) {
+    return {
+      pool: genuineMastered,
+      genuineMastered,
+      usesFallbackAlifBaTa: false,
+    };
+  }
+
+  const fallbackIdSet = new Set<string>(EARLIEST_FALLBACK_IDS);
+  const fallbackPool = HIJAIYYAH_LETTERS.filter((l) =>
+    fallbackIdSet.has(l.id)
+  );
+
+  return {
+    pool: fallbackPool,
+    genuineMastered,
+    usesFallbackAlifBaTa: true,
+  };
+}
 
 function statKey(batchIdx: number, letterId: string): string {
   return `${batchIdx}:${letterId}`;
@@ -161,14 +206,20 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
   const [showStatsModal, setShowStatsModal] = useState<boolean>(false);
+  const [remediationActive, setRemediationActive] = useState<boolean>(false);
 
   const expiredNotifiedRef = useRef<boolean>(false);
   const lastWholeSecondRef = useRef<number>(5);
   const lastTargetIdRef = useRef<string | null>(null);
   const lastReinforcementIdRef = useRef<string | null>(null);
 
+  useEffect(() => {
+    preloadRemediationPrompt();
+  }, []);
+
   const barisMeta = BARIS_INFO[baris];
   const setupBatches = buildLetterBatches(tickedIds);
+  const setupPoolInfo = getInterleavingPool(setupBatches, 0, records);
 
   const toggleTick = (id: string) => {
     setTickedIds((prev) =>
@@ -198,18 +249,13 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       recordsSnapshot: Record<string, RecordSymbol>
     ): DrillCardItem => {
       const currentBatch = batches[batchIdx] || [];
-      const pendingBatchIds = new Set(
-        batches.slice(batchIdx).flat().map((l) => l.id)
+      const { pool: masteredPool } = getInterleavingPool(
+        batches,
+        batchIdx,
+        recordsSnapshot
       );
 
-      // Mastered pool: letters recorded as '/' or 'M' and not currently pending in this or upcoming batches
-      const masteredPool = HIJAIYYAH_LETTERS.filter(
-        (l) =>
-          !pendingBatchIds.has(l.id) &&
-          (recordsSnapshot[l.id] === '/' || recordsSnapshot[l.id] === 'M')
-      );
-
-      // Step in 3-card cycle per batch: 0 -> Dikuasai (1/2), 1 -> Dikuasai (2/2), 2 -> Fokus (Tidak Dikuasai)
+      // Step in 3-card cycle per batch: 0 -> Dikuasai/Selang-Seli (1/2), 1 -> Dikuasai/Selang-Seli (2/2), 2 -> Fokus (Tidak Dikuasai)
       const stepInCycle = (nextBatchRound - 1) % 3;
       const shouldShowMastered =
         masteredPool.length > 0 && (stepInCycle === 0 || stepInCycle === 1);
@@ -270,6 +316,8 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     setTotalRoundsCompleted(0);
     setCurrentCard(generateNextCard(1, 1, batches, 0, {}, records));
     setIsCardActive(false);
+    stopAllAudio();
+    setRemediationActive(false);
     setRemainingMs(DURATION_MS);
     setIsPaused(false);
     setRevealCurrentHint(false);
@@ -289,7 +337,8 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       completedBatchIdx !== null ||
       isAllBatchesCompleted ||
       isPaused ||
-      isExpired
+      isExpired ||
+      remediationActive
     ) {
       return;
     }
@@ -325,6 +374,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     isAllBatchesCompleted,
     isPaused,
     isExpired,
+    remediationActive,
     muted,
   ]);
 
@@ -343,29 +393,42 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       let nextBatches = sessionBatches;
       let notice: string | null = null;
 
-      // Rule 1: If a previously mastered reinforcement letter is marked Tidak Menguasai ->
-      // record as Ulang ('U') and add to the next drill group
+      // Rule 1: If a reinforcement letter is marked Tidak Menguasai ->
+      // - If previously mastered ('/', 'M', or 'U'), record as Ulang ('U') and add to next drill group
+      // - If never mastered before (e.g. Alif/Ba/Ta fallback), keep/record as Tidak Menguasai ('X'), never 'U'
       if (currentCard.role === 'reinforcement' && !isCorrect) {
-        nextRecords = { ...records, [letterId]: 'U' };
-        const nextDemoted = demotedUlangIds.includes(letterId)
-          ? demotedUlangIds
-          : [...demotedUlangIds, letterId];
-        const nextSessionUlang = sessionUlangIds.includes(letterId)
-          ? sessionUlangIds
-          : [...sessionUlangIds, letterId];
-        setDemotedUlangIds(nextDemoted);
-        setSessionUlangIds(nextSessionUlang);
+        const priorSymbol = records[letterId];
+        const wasPreviouslyMastered =
+          priorSymbol === '/' || priorSymbol === 'M' || priorSymbol === 'U';
 
-        nextBatches = insertLetterIntoNextBatchesAlphabetically(
-          sessionBatches,
-          activeBatchIndex,
-          currentCard.letter,
-          false
-        );
-        setSessionBatches(nextBatches);
+        if (wasPreviouslyMastered) {
+          nextRecords = { ...records, [letterId]: 'U' };
+          const nextDemoted = demotedUlangIds.includes(letterId)
+            ? demotedUlangIds
+            : [...demotedUlangIds, letterId];
+          const nextSessionUlang = sessionUlangIds.includes(letterId)
+            ? sessionUlangIds
+            : [...sessionUlangIds, letterId];
+          setDemotedUlangIds(nextDemoted);
+          setSessionUlangIds(nextSessionUlang);
 
-        notice = `Huruf ${currentCard.letter.name} direkod sebagai Ulang (U) dan dimasukkan ke kumpulan seterusnya mengikut susunan abjad.`;
-        onUpdateRecords(nextRecords, true);
+          nextBatches = insertLetterIntoNextBatchesAlphabetically(
+            sessionBatches,
+            activeBatchIndex,
+            currentCard.letter,
+            false
+          );
+          setSessionBatches(nextBatches);
+
+          notice = `Huruf ${currentCard.letter.name} direkod sebagai Ulang (U) dan dimasukkan ke kumpulan seterusnya mengikut susunan abjad.`;
+          onUpdateRecords(nextRecords, true);
+        } else {
+          if (priorSymbol !== 'X') {
+            nextRecords = { ...records, [letterId]: 'X' };
+            onUpdateRecords(nextRecords, true);
+          }
+          notice = `Huruf selang-seli ${currentCard.letter.name} belum pernah dikuasai dan kekal direkod sebagai Tidak Menguasai (X).`;
+        }
       } else if (currentCard.role === 'target') {
         const curStat = drillStats[key] || { history: [] };
         const nextHistory: ('correct' | 'wrong')[] = [
@@ -494,9 +557,11 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       return;
     }
 
+    stopAllAudio();
     lastTargetIdRef.current = null;
     setActiveBatchIndex(nextIdx);
     setCompletedBatchIdx(null);
+    setRemediationActive(false);
     setSessionNotice(null);
     setCurrentCard(
       generateNextCard(
@@ -517,6 +582,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
   };
 
   const handleFinishDrill = () => {
+    stopAllAudio();
     if (!isAllBatchesCompleted && completedBatchIdx === null) {
       playStageCompleteFanfare(muted);
     }
@@ -551,11 +617,22 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     onUpdateRecords(updatedRecords, false);
     setIsDrilling(false);
     setIsCardActive(false);
+    setRemediationActive(false);
     setCompletedBatchIdx(null);
     setIsAllBatchesCompleted(false);
     setShowStatsModal(false);
     setCurrentCard(null);
   };
+
+  const handleTriggerDrillRemediation = useCallback(
+    (playTone: boolean) => {
+      if (playTone) {
+        playSalahTone(muted);
+      }
+      setRemediationActive(true);
+    },
+    [muted]
+  );
 
   // Keyboard shortcuts during drill
   useEffect(() => {
@@ -564,13 +641,22 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
+      if (remediationActive) return;
+
       if (e.code === 'Space' || e.code === 'Enter') {
         e.preventDefault();
         if (!isCardActive) {
           setIsCardActive(true);
           return;
         }
-        handleGradeDrillCard(!isExpired);
+        if (!isExpired) {
+          handleGradeDrillCard(true);
+        } else {
+          handleTriggerDrillRemediation(false);
+        }
+      } else if (e.key.toLowerCase() === 'x' && isCardActive) {
+        e.preventDefault();
+        handleTriggerDrillRemediation(!isExpired);
       } else if (e.key.toLowerCase() === 'a' && isCardActive) {
         e.preventDefault();
         speakLetterSound(currentCard.letter, baris, { muted });
@@ -586,9 +672,11 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     isCardActive,
     isAllBatchesCompleted,
     completedBatchIdx,
+    remediationActive,
     currentCard,
     isExpired,
     handleGradeDrillCard,
+    handleTriggerDrillRemediation,
     baris,
     muted,
   ]);
@@ -599,6 +687,15 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
     const secondsDisplay = (remainingMs / 1000).toFixed(1);
     const showIllustrationNow = showHintDuringDrill || revealCurrentHint;
     const currentBatch = sessionBatches[activeBatchIndex] || [];
+    const activePoolInfo = getInterleavingPool(
+      sessionBatches,
+      activeBatchIndex,
+      records
+    );
+    const isCurrentReinforcementMastered =
+      currentCard.role === 'reinforcement' &&
+      (records[currentCard.letter.id] === '/' ||
+        records[currentCard.letter.id] === 'M');
 
     const renderDrillGradingButton = () => {
       if (!isCardActive) {
@@ -615,21 +712,31 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       }
 
       return !isExpired ? (
-        <button
-          type="button"
-          onClick={() => handleGradeDrillCard(true)}
-          className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-3 rounded-2xl bg-emerald-600 px-5 text-lg sm:text-xl font-bold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all"
-        >
-          <Check className="h-6 w-6 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
-          <span>Menguasai ({secondsDisplay}s)</span>
-        </button>
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => handleGradeDrillCard(true)}
+            className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-3 sm:px-5 text-base sm:text-xl font-bold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all"
+          >
+            <Check className="h-5 w-5 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
+            <span>Menguasai ({secondsDisplay}s)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTriggerDrillRemediation(true)}
+            className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-2 rounded-2xl bg-red-600 px-3 sm:px-5 text-base sm:text-xl font-bold text-white shadow-sm hover:bg-red-700 active:scale-[0.99] transition-all"
+          >
+            <X className="h-5 w-5 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
+            <span>Tidak Menguasai (X)</span>
+          </button>
+        </div>
       ) : (
         <motion.button
           type="button"
           initial={{ scale: 0.98, opacity: 0.85 }}
           animate={{ scale: 1, opacity: 1 }}
           transition={{ duration: 0.14 }}
-          onClick={() => handleGradeDrillCard(false)}
+          onClick={() => handleTriggerDrillRemediation(false)}
           className="flex w-full min-h-[64px] sm:min-h-[68px] items-center justify-center gap-3 rounded-2xl bg-red-600 px-5 text-lg sm:text-xl font-bold text-white shadow-sm hover:bg-red-700 active:scale-[0.99] transition-all"
         >
           <X className="h-6 w-6 sm:h-7 sm:w-7 stroke-[3] shrink-0" />
@@ -825,14 +932,11 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
       const nextHasCarriedFailed = nextLetters.some(
         (l) => completedLetterIds.has(l.id) && records[l.id] === 'X'
       );
-      const nextPendingIds = new Set(
-        sessionBatches.slice(completedBatchIdx + 1).flat().map((l) => l.id)
+      const nextPoolInfo = getInterleavingPool(
+        sessionBatches,
+        completedBatchIdx + 1,
+        records
       );
-      const nextMasteredCount = HIJAIYYAH_LETTERS.filter(
-        (l) =>
-          !nextPendingIds.has(l.id) &&
-          (records[l.id] === '/' || records[l.id] === 'M')
-      ).length;
 
       const completedOutcomes = completedLetters.map((letter) => {
         const st = drillStats[statKey(completedBatchIdx, letter.id)] || { history: [] };
@@ -978,14 +1082,26 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                       );
                     })}
                   </div>
-                  {nextMasteredCount > 0 && (
-                    <p className="mt-2.5 text-xs text-teal-800">
-                      Disulam selang-seli dengan <strong>{nextMasteredCount} huruf yang telah dikuasai</strong> (2 bunyi dikuasai → 1 bunyi fokus)
-                      {nextLetters.length < BATCH_SIZE
-                        ? `, walaupun baki kumpulan tinggal ${nextLetters.length} huruf.`
-                        : '.'}
-                    </p>
-                  )}
+                  <p className="mt-2.5 text-xs text-teal-800">
+                    {nextPoolInfo.usesFallbackAlifBaTa ? (
+                      <>
+                        Kurang dari 3 huruf dikuasai — disulam selang-seli dengan{' '}
+                        <strong>Alif, Ba dan Ta sahaja</strong> (2 bunyi selang-seli → 1 bunyi fokus)
+                        {nextLetters.length < BATCH_SIZE
+                          ? `, walaupun baki kumpulan tinggal ${nextLetters.length} huruf.`
+                          : '.'}
+                      </>
+                    ) : (
+                      <>
+                        Disulam selang-seli dengan{' '}
+                        <strong>{nextPoolInfo.genuineMastered.length} huruf yang telah dikuasai</strong>{' '}
+                        (2 bunyi dikuasai → 1 bunyi fokus)
+                        {nextLetters.length < BATCH_SIZE
+                          ? `, walaupun baki kumpulan tinggal ${nextLetters.length} huruf.`
+                          : '.'}
+                      </>
+                    )}
+                  </p>
                   {(nextHasUlang || nextHasCarriedFailed) && (
                     <p className="mt-1.5 text-xs text-amber-900">
                       Huruf yang tidak dikuasai atau perlu diulang daripada kumpulan sebelumnya dimasukkan ke dalam Kumpulan {nextNum} mengikut susunan abjad.
@@ -1097,9 +1213,13 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
               >
                 {!isCardActive
                   ? `Kumpulan ${activeBatchIndex + 1}/${sessionBatches.length} · Sedia`
-                  : currentCard.role === 'target'
-                    ? `Fokus Kumpulan ${activeBatchIndex + 1}/${sessionBatches.length}`
-                    : `Dikuasai (${currentCard.reinforcementSlot || 1}/2)`}
+                  : remediationActive
+                    ? `Ulangan 5× (${currentCard.letter.name})`
+                    : currentCard.role === 'target'
+                      ? `Fokus Kumpulan ${activeBatchIndex + 1}/${sessionBatches.length}`
+                      : isCurrentReinforcementMastered
+                        ? `Dikuasai (${currentCard.reinforcementSlot || 1}/2)`
+                        : `Selang-Seli (${currentCard.reinforcementSlot || 1}/2)`}
               </span>
               <span className="text-slate-300" aria-hidden="true">
                 ·
@@ -1180,7 +1300,20 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
               </div>
             )}
 
-            <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-sm">
+            {remediationActive ? (
+              <EchoRemediationView
+                letter={currentCard.letter}
+                baris={baris}
+                muted={muted}
+                phoneInvertCardMode={phoneInvertCardMode}
+                onComplete={() => {
+                  setRemediationActive(false);
+                  handleGradeDrillCard(false);
+                }}
+              />
+            ) : (
+              <>
+                <div className="flex-1 min-h-0 flex flex-col rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-sm">
               {!isCardActive ? (
                 <div
                   className={`flex-1 min-h-0 flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-slate-50/80 px-6 py-6 text-center ${
@@ -1194,7 +1327,15 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                     Bersedia Untuk Latih Tubi {barisMeta.label}
                   </h3>
                   <p className="mt-2 max-w-sm text-sm text-slate-600">
-                    Kumpulan {activeBatchIndex + 1} ({currentBatch.length} huruf fokus) tetap disulam selang-seli dengan 2 bunyi huruf yang telah dikuasai sebelum 1 bunyi fokus. Tekan butang <strong>Mula</strong> di bawah apabila murid sudah bersedia.
+                    {activePoolInfo.usesFallbackAlifBaTa ? (
+                      <>
+                        Kumpulan {activeBatchIndex + 1} ({currentBatch.length} huruf fokus) disulam selang-seli dengan 2 bunyi daripada <strong>Alif, Ba dan Ta sahaja</strong> sebelum 1 bunyi fokus. Tekan butang <strong>Mula</strong> di bawah apabila murid sudah bersedia.
+                      </>
+                    ) : (
+                      <>
+                        Kumpulan {activeBatchIndex + 1} ({currentBatch.length} huruf fokus) tetap disulam selang-seli dengan 2 bunyi huruf yang telah dikuasai sebelum 1 bunyi fokus. Tekan butang <strong>Mula</strong> di bawah apabila murid sudah bersedia.
+                      </>
+                    )}
                   </p>
                 </div>
               ) : (
@@ -1214,7 +1355,9 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                         className={`flex flex-col items-center justify-center rounded-2xl border px-4 py-3 min-h-0 ${
                           currentCard.role === 'target'
                             ? 'border-amber-300 bg-amber-50/80'
-                            : 'border-emerald-200 bg-emerald-50/50'
+                            : isCurrentReinforcementMastered
+                              ? 'border-emerald-200 bg-emerald-50/50'
+                              : 'border-teal-200 bg-teal-50/50'
                         }`}
                       >
                         <span
@@ -1341,6 +1484,8 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
               </div>
               {renderDrillGradingButton()}
             </div>
+              </>
+            )}
           </div>
 
           {/* Desktop Right Live Drill Progress Panel */}
@@ -1544,7 +1689,7 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
                   1
                 </span>
                 <p>
-                  <strong className="text-slate-900">2 Bunyi Dikuasai Sebelum 1 Fokus:</strong> Sistem memilih secara rawak 2 huruf yang telah dikuasai ({masteredLetters.length} huruf dikuasai) sebelum memaparkan 1 huruf fokus yang tidak dikuasai.
+                  <strong className="text-slate-900">2 Bunyi Selang-Seli Sebelum 1 Fokus:</strong> Jika murid belum menguasai atau hanya menguasai kurang daripada 3 huruf, latih tubi disulam dengan <strong>Alif, Ba dan Ta sahaja</strong>. Apabila murid telah menguasai 3 huruf atau lebih ({masteredLetters.length} huruf dikuasai), semua huruf yang telah dikuasai disulam seperti biasa.
                 </p>
               </div>
               <div className="flex items-start gap-3">
@@ -1611,24 +1756,36 @@ export const DrillSetupAndSession: React.FC<DrillSetupAndSessionProps> = ({
 
             <div className="mt-5 border-t border-slate-100 pt-4">
               <p className="text-xs font-semibold text-slate-700">
-                Huruf Dikuasai Dalam Kolam Selang-Seli ({masteredLetters.filter((l) => !tickedIds.includes(l.id)).length})
+                Huruf Dalam Kolam Selang-Seli ({setupPoolInfo.pool.length})
               </p>
-              {masteredLetters.filter((l) => !tickedIds.includes(l.id)).length > 0 ? (
-                <div className="mt-2.5 flex flex-wrap gap-1.5" dir="rtl">
-                  {masteredLetters
-                    .filter((l) => !tickedIds.includes(l.id))
-                    .map((l) => (
-                      <span
-                        key={l.id}
-                        className="inline-flex items-center justify-center rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-arabic text-lg font-bold text-emerald-900"
-                      >
-                        {l[baris].glyph}
-                      </span>
-                    ))}
-                </div>
-              ) : (
-                <p className="mt-1.5 text-xs text-slate-500">
-                  Tiada huruf dikuasai lagi dalam kolam ini. Jalankan Ujian 5 Saat dahulu atau sistem akan terus menguji huruf fokus yang dipilih.
+              <div className="mt-2.5 flex flex-wrap gap-1.5" dir="rtl">
+                {setupPoolInfo.pool.map((l) => {
+                  const isMastered =
+                    records[l.id] === '/' || records[l.id] === 'M';
+                  return (
+                    <span
+                      key={l.id}
+                      title={
+                        isMastered
+                          ? `${l.name} · Dikuasai`
+                          : `${l.name} · Selang-seli huruf terawal`
+                      }
+                      className={`inline-flex items-center justify-center rounded-md border px-2.5 py-1 font-arabic text-lg font-bold ${
+                        isMastered
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                          : 'border-teal-200 bg-teal-50 text-teal-900'
+                      }`}
+                    >
+                      {l[baris].glyph}
+                    </span>
+                  );
+                })}
+              </div>
+              {setupPoolInfo.usesFallbackAlifBaTa && (
+                <p className="mt-2 text-xs text-teal-800">
+                  {setupPoolInfo.genuineMastered.length === 0
+                    ? 'Tiada huruf dikuasai lagi — latih tubi disulam selang-seli dengan huruf Alif, Ba dan Ta sahaja.'
+                    : 'Murid menguasai kurang daripada 3 huruf — latih tubi disulam selang-seli dengan huruf Alif, Ba dan Ta sahaja.'}
                 </p>
               )}
             </div>

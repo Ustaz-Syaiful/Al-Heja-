@@ -46,7 +46,7 @@ const VALID_LETTER_IDS = new Set<string>([
 const VALID_BARIS: BarisType[] = ['fathah', 'kasrah', 'dhommah'];
 const VALID_SYMBOLS = new Set<RecordSymbol>(['/', 'X', 'U', 'M', null]);
 
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 let cachedClient: Client | null = null;
 let cachedConfigKey = '';

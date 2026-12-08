@@ -24,6 +24,30 @@ import {
 type AppView = 'study' | 'assessment' | 'drill' | 'records';
 
 const STORAGE_KEY = 'modul_al_heja_state_v1';
+const TEACHER_TOKEN_STORAGE_KEY = 'modul_al_heja_teacher_token_v1';
+
+function loadStoredTeacherToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const token = window.localStorage.getItem(TEACHER_TOKEN_STORAGE_KEY);
+    return token && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredTeacherToken(token: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token && token.trim()) {
+      window.localStorage.setItem(TEACHER_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      window.localStorage.removeItem(TEACHER_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 interface PersistedMultiState {
   activeStudentId: string;
@@ -58,6 +82,54 @@ function hasStudentProgress(rec: AllBarisRecords): boolean {
     Object.keys(rec.kasrah).length > 0 ||
     Object.keys(rec.dhommah).length > 0
   );
+}
+
+function isUntouchedDefaultStudent(student: TursoStudentRecord): boolean {
+  return (
+    student.id === 'murid-1' &&
+    student.studentName.trim() === 'Murid 1' &&
+    !hasStudentProgress(student.allRecords)
+  );
+}
+
+function mergeBarisRecords(
+  cloudRec: AllBarisRecords,
+  localRec: AllBarisRecords,
+  preferLocal: boolean
+): AllBarisRecords {
+  const merged = createEmptyRecords();
+  for (const baris of ['fathah', 'kasrah', 'dhommah'] as BarisType[]) {
+    const cMap = cloudRec[baris] || {};
+    const lMap = localRec[baris] || {};
+    const keys = new Set([...Object.keys(cMap), ...Object.keys(lMap)]);
+    for (const k of keys) {
+      const cVal = cMap[k] ?? null;
+      const lVal = lMap[k] ?? null;
+      if (lVal !== null && cVal !== null) {
+        merged[baris][k] = preferLocal ? lVal : cVal;
+      } else {
+        const chosen = preferLocal ? (lVal ?? cVal) : (cVal ?? lVal);
+        if (chosen !== null) {
+          merged[baris][k] = chosen;
+        }
+      }
+    }
+  }
+  return merged;
+}
+
+function areRecordsEqual(a: AllBarisRecords, b: AllBarisRecords): boolean {
+  for (const baris of ['fathah', 'kasrah', 'dhommah'] as BarisType[]) {
+    const mapA = a[baris] || {};
+    const mapB = b[baris] || {};
+    const keys = new Set([...Object.keys(mapA), ...Object.keys(mapB)]);
+    for (const k of keys) {
+      if ((mapA[k] ?? null) !== (mapB[k] ?? null)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function createDefaultStudent(): TursoStudentRecord {
@@ -127,13 +199,17 @@ export default function App() {
   const [showQuickAdd, setShowQuickAdd] = useState<boolean>(false);
   const [quickAddName, setQuickAddName] = useState<string>('');
 
-  // Turso cloud sync state (auth token stays in React memory only)
+  // Turso cloud sync state (token persisted safely in localStorage so reloads keep cloud sync active)
   const [dbReady, setDbReady] = useState<boolean>(false);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
-  const [teacherToken, setTeacherToken] = useState<string | null>(null);
+  const [teacherToken, setTeacherToken] = useState<string | null>(() => loadStoredTeacherToken());
   const [syncBusy, setSyncBusy] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const skipNextAutoSyncRef = useRef<boolean>(false);
+  const studentsRef = useRef<TursoStudentRecord[]>(students);
+  studentsRef.current = students;
+  const activeStudentIdRef = useRef<string>(activeStudentId);
+  activeStudentIdRef.current = activeStudentId;
 
   const activeStudent =
     students.find((s) => s.id === activeStudentId) ?? students[0] ?? createDefaultStudent();
@@ -150,27 +226,6 @@ export default function App() {
     }
   }, [activeStudentId, students]);
 
-  // Preload browser speechSynthesis voices cleanly & check if Turso backend is ready
-  useEffect(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.getVoices();
-    }
-    let mounted = true;
-    checkBackendHealth().then(async (health) => {
-      if (!mounted) return;
-      setDbReady(health.dbReady);
-      if (health.dbReady) {
-        const status = await fetchAuthStatus();
-        if (mounted && status) {
-          setAuthStatus(status);
-        }
-      }
-    });
-    return () => {
-      mounted = false;
-    };
-  }, []);
-
   const syncStudentToTurso = useCallback(
     async (
       token: string,
@@ -186,6 +241,7 @@ export default function App() {
 
       if ('error' in res) {
         if (res.unauthorized) {
+          saveStoredTeacherToken(null);
           setTeacherToken(null);
         }
         setSyncError(res.error);
@@ -196,6 +252,127 @@ export default function App() {
     },
     []
   );
+
+  const reconcileWithTurso = useCallback(
+    async (token: string, silentOnUnauthorized = false) => {
+      setSyncBusy(true);
+      setSyncError(null);
+
+      const listRes = await fetchTursoStudents(token);
+      if ('error' in listRes) {
+        setSyncBusy(false);
+        if (listRes.unauthorized) {
+          saveStoredTeacherToken(null);
+          setTeacherToken(null);
+          if (!silentOnUnauthorized) {
+            setSyncError(listRes.error);
+          }
+          return false;
+        }
+        setSyncError(listRes.error);
+        return false;
+      }
+
+      const cloudStudents = listRes.students;
+      const mergedMap = new Map<string, TursoStudentRecord>();
+      for (const cs of cloudStudents) {
+        mergedMap.set(cs.id, cs);
+      }
+
+      const toUpload: TursoStudentRecord[] = [];
+      for (const ls of studentsRef.current) {
+        const existing = mergedMap.get(ls.id);
+        const localHasData = !isUntouchedDefaultStudent(ls);
+
+        if (!existing) {
+          if (localHasData || cloudStudents.length === 0) {
+            mergedMap.set(ls.id, ls);
+            toUpload.push(ls);
+          }
+          continue;
+        }
+
+        if (!localHasData) {
+          continue;
+        }
+
+        if (isUntouchedDefaultStudent(existing)) {
+          mergedMap.set(ls.id, ls);
+          toUpload.push(ls);
+          continue;
+        }
+
+        const localTime = Date.parse(ls.updatedAt) || 0;
+        const cloudTime = Date.parse(existing.updatedAt) || 0;
+        const preferLocal = localTime > cloudTime;
+        const mergedRecords = mergeBarisRecords(existing.allRecords, ls.allRecords, preferLocal);
+        const mergedName =
+          preferLocal && ls.studentName.trim()
+            ? ls.studentName.trim().slice(0, 80)
+            : existing.studentName;
+
+        const mergedStudent: TursoStudentRecord = {
+          id: existing.id,
+          studentName: mergedName,
+          allRecords: mergedRecords,
+          updatedAt: preferLocal ? ls.updatedAt : existing.updatedAt,
+        };
+        mergedMap.set(existing.id, mergedStudent);
+
+        if (
+          mergedName !== existing.studentName ||
+          !areRecordsEqual(mergedRecords, existing.allRecords)
+        ) {
+          toUpload.push(mergedStudent);
+        }
+      }
+
+      for (const item of toUpload) {
+        const uploaded = await syncStudentToTurso(token, item.id, item.studentName, item.allRecords);
+        if (uploaded) {
+          mergedMap.set(uploaded.id, uploaded);
+        }
+      }
+
+      const mergedList = Array.from(mergedMap.values());
+      if (mergedList.length > 0) {
+        skipNextAutoSyncRef.current = true;
+        setStudents(mergedList);
+        if (!mergedMap.has(activeStudentIdRef.current)) {
+          setActiveStudentId(mergedList[0].id);
+        }
+      }
+      setSyncBusy(false);
+      return true;
+    },
+    [syncStudentToTurso]
+  );
+
+  // Preload browser speechSynthesis voices cleanly & check if Turso backend is ready
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+    }
+    let mounted = true;
+    checkBackendHealth().then(async (health) => {
+      if (!mounted) return;
+      setDbReady(health.dbReady);
+      if (health.dbReady) {
+        const status = await fetchAuthStatus();
+        if (mounted && status) {
+          setAuthStatus(status);
+        }
+        const savedToken = loadStoredTeacherToken();
+        if (mounted && savedToken) {
+          setTeacherToken(savedToken);
+          await reconcileWithTurso(savedToken, true);
+        }
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [reconcileWithTurso]);
 
   // Debounced automatic save to Turso when signed in and active student's name/records change
   useEffect(() => {
@@ -211,59 +388,25 @@ export default function App() {
   }, [dbReady, teacherToken, studentId, studentName, allRecords, syncStudentToTurso]);
 
   const handleTeacherAuthenticated = async (token: string) => {
+    saveStoredTeacherToken(token);
     setTeacherToken(token);
     setAuthStatus({ configured: true, mode: authStatus?.mode === 'env' ? 'env' : 'claimed' });
-    setSyncBusy(true);
-    setSyncError(null);
-
-    const listRes = await fetchTursoStudents(token);
-    if ('error' in listRes) {
-      setSyncBusy(false);
-      if (listRes.unauthorized) {
-        setTeacherToken(null);
-      }
-      setSyncError(listRes.error);
-      return;
+    const ok = await reconcileWithTurso(token, false);
+    if (ok) {
+      setBannerMessage('Penyegerakan awan Turso aktif dan rekod murid telah dikemaskini.');
     }
+  };
 
-    const cloudStudents = listRes.students;
-    const mergedMap = new Map<string, TursoStudentRecord>();
-    for (const cs of cloudStudents) {
-      mergedMap.set(cs.id, cs);
+  const handleManualSyncAll = async () => {
+    if (!teacherToken) return;
+    const ok = await reconcileWithTurso(teacherToken, false);
+    if (ok) {
+      setBannerMessage('Semua rekod murid berjaya disegerakkan dengan awan Turso.');
     }
-
-    const toUpload: TursoStudentRecord[] = [];
-    for (const ls of students) {
-      const existing = mergedMap.get(ls.id);
-      const localHasData =
-        hasStudentProgress(ls.allRecords) || ls.studentName.trim() !== 'Murid 1';
-      if (!existing) {
-        if (localHasData || cloudStudents.length === 0) {
-          mergedMap.set(ls.id, ls);
-          toUpload.push(ls);
-        }
-      } else if (!hasStudentProgress(existing.allRecords) && hasStudentProgress(ls.allRecords)) {
-        mergedMap.set(ls.id, ls);
-        toUpload.push(ls);
-      }
-    }
-
-    for (const item of toUpload) {
-      await syncStudentToTurso(token, item.id, item.studentName, item.allRecords);
-    }
-
-    const mergedList = Array.from(mergedMap.values());
-    if (mergedList.length > 0) {
-      skipNextAutoSyncRef.current = true;
-      setStudents(mergedList);
-      if (!mergedMap.has(activeStudentId)) {
-        setActiveStudentId(mergedList[0].id);
-      }
-    }
-    setSyncBusy(false);
   };
 
   const handleLogoutTeacher = () => {
+    saveStoredTeacherToken(null);
     setTeacherToken(null);
     setSyncError(null);
   };
@@ -271,6 +414,9 @@ export default function App() {
   const handleSelectStudent = (idToSelect: string) => {
     const target = students.find((s) => s.id === idToSelect);
     if (!target) return;
+    if (dbReady && teacherToken && studentId !== target.id) {
+      void syncStudentToTurso(teacherToken, studentId, studentName, allRecords);
+    }
     skipNextAutoSyncRef.current = true;
     setActiveStudentId(target.id);
     setBannerMessage(`Profil murid "${target.studentName}" dipilih.`);
@@ -310,7 +456,10 @@ export default function App() {
       const res = await deleteTursoStudent(teacherToken, idToDelete);
       setSyncBusy(false);
       if (!res.ok) {
-        if (res.unauthorized) setTeacherToken(null);
+        if (res.unauthorized) {
+          saveStoredTeacherToken(null);
+          setTeacherToken(null);
+        }
         setSyncError(res.error || 'Gagal memadam rekod.');
         return;
       }
@@ -383,9 +532,14 @@ export default function App() {
     const values = Object.values(results);
     const mastered = values.filter((v) => v === '/' || v === 'M').length;
     const weak = values.filter((v) => v === 'X' || v === 'U').length;
+    const localNote = !dbReady
+      ? ' (Disimpan di peranti ini sahaja kerana simpanan awan belum dikonfigurasi.)'
+      : !teacherToken
+        ? ' (Disimpan di peranti ini sahaja — log masuk guru di Rekod Murid untuk simpanan awan.)'
+        : '';
 
     setBannerMessage(
-      `Ujian ${BARIS_INFO[activeBaris].label} (${studentName || 'Murid'}) selesai: ${mastered} huruf dikuasai dan ${weak} huruf dikenal pasti untuk latih tubi.`
+      `Ujian ${BARIS_INFO[activeBaris].label} (${studentName || 'Murid'}) selesai: ${mastered} huruf dikuasai dan ${weak} huruf dikenal pasti untuk latih tubi.${localNote}`
     );
     setActiveView('drill');
   };
@@ -399,8 +553,12 @@ export default function App() {
       [activeBaris]: updated,
     }));
     if (!silent) {
+      const localNote =
+        dbReady && !teacherToken
+          ? ' (Disimpan di peranti ini sahaja — log masuk guru di Rekod Murid untuk simpanan awan.)'
+          : '';
       setBannerMessage(
-        `Rekod latih tubi bagi Baris ${BARIS_INFO[activeBaris].label} (${studentName || 'Murid'}) telah dikemaskini.`
+        `Rekod latih tubi bagi Baris ${BARIS_INFO[activeBaris].label} (${studentName || 'Murid'}) telah dikemaskini.${localNote}`
       );
     }
   };
@@ -747,9 +905,7 @@ export default function App() {
             onAuthSuccess={handleTeacherAuthenticated}
             onLogoutTeacher={handleLogoutTeacher}
             onManualSync={() => {
-              if (teacherToken) {
-                void syncStudentToTurso(teacherToken, studentId, studentName, allRecords);
-              }
+              void handleManualSyncAll();
             }}
           />
         )}

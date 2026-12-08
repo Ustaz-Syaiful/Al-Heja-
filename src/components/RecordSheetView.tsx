@@ -577,8 +577,26 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
         </div>
       </section>
 
-      {/* Turso Cloud Sync Panel (shown when Turso backend is configured) */}
-      {dbReady && (
+      {/* Turso Cloud Sync Panel */}
+      {!dbReady ? (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5">
+          <div className="flex items-start gap-3">
+            <Database className="h-4 w-4 text-amber-700 mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <div className="text-sm font-bold text-amber-950">
+                Simpanan Setempat Sahaja (Pangkalan Data Awan Turso Belum Dikonfigurasi)
+              </div>
+              <p className="text-xs text-amber-900/90 leading-relaxed">
+                Rekod murid kini disimpan di pelayar peranti ini sahaja dan tidak dikongsi ke peranti lain.
+                Untuk menyegerakkan rekod antara telefon dan komputer, pastikan pemboleh ubah persekitaran{' '}
+                <span className="font-semibold">TURSO_DATABASE_URL</span> dan{' '}
+                <span className="font-semibold">TURSO_AUTH_TOKEN</span> telah dimasukkan di tetapan projek
+                pelayan (seperti Vercel → Settings → Environment Variables) dan lakukan Redeploy.
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : (
         <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           {!isAuthenticated ? (
             <form
@@ -591,13 +609,13 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
                   <span>
                     {authStatus?.mode === 'unclaimed'
                       ? 'Tetapkan Kata Laluan Guru (Kali Pertama) — Turso'
-                      : 'Log Masuk Guru Untuk Simpanan Turso'}
+                      : 'Log Masuk Guru Untuk Simpanan Awan Turso'}
                   </span>
                 </div>
                 <p className="text-xs text-slate-600">
                   {authStatus?.mode === 'unclaimed'
                     ? 'Cipta kata laluan guru (minimum 4 aksara) untuk menyegerakkan rekod semua murid ke pangkalan data Turso.'
-                    : 'Masukkan kata laluan guru untuk menyegerakkan dan memuatkan rekod murid dari pangkalan data Turso.'}
+                    : 'Masukkan kata laluan guru untuk menyimpan rekod peranti ini ke awan Turso serta memuat turun rekod dari peranti lain.'}
                 </p>
                 {authError && (
                   <p className="text-xs font-semibold text-red-700">{authError}</p>
@@ -664,7 +682,7 @@ export const RecordSheetView: React.FC<RecordSheetViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50 transition-colors whitespace-nowrap"
                 >
                   <Save className="h-3.5 w-3.5" />
-                  <span>{syncBusy ? 'Menyimpan...' : 'Simpan ke Turso'}</span>
+                  <span>{syncBusy ? 'Menyegerakkan...' : 'Segerakkan Semua ke Turso'}</span>
                 </button>
                 <button
                   type="button"
